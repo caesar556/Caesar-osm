@@ -46,7 +46,7 @@ func (s *State) snapshotLocked() Snapshot {
 		Tasks:              cloneTasks(s.tasks),
 		Graph:              s.graph,
 		Coverage:           append([]coverage.CoverageCell(nil), s.coverage...),
-		Hypotheses:         append([]HypothesisRecord(nil), s.hypotheses...),
+		Hypotheses:         cloneHypotheses(s.hypotheses),
 		Research:           append([]ResearchRecord(nil), s.research...),
 		PendingDestructive: clonePending(s.pendingDestructive),
 		Version:            s.version,

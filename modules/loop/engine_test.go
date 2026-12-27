@@ -321,6 +321,27 @@ func TestUnit_KillSwitchStopsRun(t *testing.T) {
 	}
 }
 
+func TestKillSwitchDuringBatchPreparationPreventsDispatch(t *testing.T) {
+	r := newUnitRig(t)
+	r.eng.Hooks = hooks.Hooks{"before": {{Tool: "echo_tool", Run: "touch " + r.kill}}}
+	calls := []tools.Call{
+		{Name: "echo_tool", Args: `{"text":"first"}`},
+		{Name: "echo_tool", Args: `{"text":"second"}`},
+	}
+	outs, killed := r.eng.runBatch(context.Background(), calls)
+	if !killed {
+		t.Fatal("runBatch did not report the kill switch")
+	}
+	if len(r.state.Log()) != 0 {
+		t.Fatalf("dispatches recorded after kill switch: %+v", r.state.Log())
+	}
+	for i, out := range outs {
+		if !strings.Contains(out, "not run") {
+			t.Fatalf("call %d output = %q, want stopped", i, out)
+		}
+	}
+}
+
 func TestUnit_NilAuditAndSupSafeAndZeroCtx(t *testing.T) {
 	r := newUnitRig(t,
 		toolCallJSON("c1", "secret_tool", map[string]any{"key": "nilflag"}),

@@ -7,6 +7,7 @@ import (
 	"caesar-osm/modules/attackgraph"
 	"caesar-osm/modules/coverage"
 	"caesar-osm/modules/evidence"
+	"caesar-osm/modules/secrets"
 )
 
 func (s *State) Find(v evidence.Verdict) {
@@ -287,6 +288,7 @@ func (s *State) SetExecExecutionID(id, executionID string) bool {
 
 // SetExecArgs records the exact serialized tool arguments used for an execution.
 func (s *State) SetExecArgs(id, args string) bool {
+	args = secrets.Text(args)
 	if s == nil {
 		return false
 	}
@@ -405,10 +407,25 @@ func (s *State) UpsertHypothesis(h HypothesisRecord) {
 	if s == nil || h.ID == "" {
 		return
 	}
+	h.AssetRef = secrets.Text(h.AssetRef)
+	h.ServiceIdentity = secrets.Text(h.ServiceIdentity)
+	h.DiscoverySource = secrets.Text(h.DiscoverySource)
+	h.Statement = secrets.Text(h.Statement)
+	h.RequiredProof = secrets.Text(h.RequiredProof)
+	h.Reason = secrets.Text(h.Reason)
+	h.EvidenceIDs = cloneStrings(h.EvidenceIDs)
+	if h.LastChangedAt.IsZero() {
+		h.LastChangedAt = time.Now().UTC()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hypotheses {
 		if s.hypotheses[i].ID == h.ID {
+			for _, evidenceID := range s.hypotheses[i].EvidenceIDs {
+				if !slices.Contains(h.EvidenceIDs, evidenceID) {
+					h.EvidenceIDs = append(h.EvidenceIDs, evidenceID)
+				}
+			}
 			s.hypotheses[i] = h
 			s.version++
 			return
@@ -425,7 +442,7 @@ func (s *State) Hypotheses() []HypothesisRecord {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]HypothesisRecord(nil), s.hypotheses...)
+	return cloneHypotheses(s.hypotheses)
 }
 
 // AddResearch appends a research provenance record.

@@ -37,6 +37,79 @@ var nameTools = []struct {
 	}},
 }
 
+var reconArtifactNameRE = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+type subdomainSourceArtifact struct {
+	Tool   string `json:"tool"`
+	Count  int    `json:"count"`
+	Status string `json:"status"`
+}
+
+type subdomainArtifactManifest struct {
+	Domain      string                    `json:"domain"`
+	CollectedAt time.Time                 `json:"collected_at"`
+	UniqueNames int                       `json:"unique_names"`
+	Sources     []subdomainSourceArtifact `json:"sources"`
+}
+
+func (t *Tools) saveSubdomainArtifacts(domain string, got [][]string, errs []error) (string, error) {
+	if t.Extra == nil || strings.TrimSpace(t.Extra.RunDir) == "" {
+		return "", nil
+	}
+	dirName := strings.Trim(reconArtifactNameRE.ReplaceAllString(domain, "-"), ".-")
+	if dirName == "" {
+		dirName = "domain"
+	}
+	dir := filepath.Join(t.Extra.RunDir, "recon-data", dirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	all := map[string]bool{}
+	manifest := subdomainArtifactManifest{Domain: domain, CollectedAt: time.Now().UTC()}
+	for i, tool := range nameTools {
+		status := "ok"
+		if i < len(errs) && errs[i] != nil {
+			status = "failed"
+		}
+		var names []string
+		if i < len(got) {
+			names = got[i]
+		}
+		for _, name := range names {
+			all[name] = true
+		}
+		manifest.Sources = append(manifest.Sources, subdomainSourceArtifact{Tool: tool.name, Count: len(names), Status: status})
+		if err := writeSubdomainArtifact(filepath.Join(dir, tool.name+".txt"), strings.Join(names, "\n")+"\n"); err != nil {
+			return "", err
+		}
+	}
+	names := sortedNames(all)
+	manifest.UniqueNames = len(names)
+	if err := writeSubdomainArtifact(filepath.Join(dir, "all.txt"), strings.Join(names, "\n")+"\n"); err != nil {
+		return "", err
+	}
+	b, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := writeSubdomainArtifact(filepath.Join(dir, "manifest.json"), string(b)+"\n"); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func writeSubdomainArtifact(path, content string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 const nameWait = 90 * time.Second // for one of them; what it found by then counts
 
 var nameSlots = make(chan struct{}, 6) // two domains at a time: bbot alone starts several processes
@@ -147,14 +220,21 @@ func (t *Tools) srcSubdomains(ctx context.Context, m *recon.Map, q string) answe
 	if ks := subfinderLacks(); len(ks) > 0 {
 		missing += "\n(subfinder has no key for " + strings.Join(ks, ", ") + ", so names are missing. The user can add free ones)"
 	}
+	artifactDir, artifactErr := t.saveSubdomainArtifacts(q, got, errs)
+	artifactNote := ""
+	if artifactErr != nil {
+		artifactNote = "\n(complete subdomain artifacts could not be saved: " + artifactErr.Error() + ")"
+	} else if artifactDir != "" {
+		artifactNote = "\nComplete per-source and merged subdomain lists saved in " + artifactDir
+	}
 	if len(counts) == 0 {
-		return answer{status: "failed", text: "no tool for this ran. certs covers a part of it" + missing}
+		return answer{status: "failed", text: "no tool for this ran. certs covers a part of it" + missing + artifactNote}
 	}
 	if len(by) == 0 {
-		return answer{status: "empty", text: strings.Join(counts, ", ") + ": no subdomain of " + q + missing}
+		return answer{status: "empty", text: strings.Join(counts, ", ") + ": no subdomain of " + q + missing + artifactNote}
 	}
 	names := m.Rank(sortedNames(by)) // the map takes the first ones
-	a := answer{status: "ok", text: fmt.Sprintf("%d subdomains of %s: %s%s\n%s", len(by), q, strings.Join(counts, ", "), missing, strings.Join(names, " ")),
+	a := answer{status: "ok", text: fmt.Sprintf("%d subdomains of %s: %s%s\n%s%s", len(by), q, strings.Join(counts, ", "), missing, strings.Join(names, " "), artifactNote),
 		facts: []recon.Fact{{To: q, Kind: "domain"}}}
 	for _, n := range names {
 		a.facts = append(a.facts, recon.Fact{From: q, Rel: "subdomain", To: n, Kind: "host"})

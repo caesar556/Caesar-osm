@@ -2,10 +2,13 @@ package audit
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func lines(t *testing.T, p string) []map[string]any {
@@ -61,5 +64,45 @@ func TestKillSwitch(t *testing.T) {
 	os.WriteFile(kill, nil, 0o600)
 	if !l.Killed() {
 		t.Fatal("kill file present but not killed")
+	}
+}
+
+func TestWriteRedactsCredentialText(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	l, err := Open(path, filepath.Join(dir, "KILL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Write("tool", map[string]any{"args": map[string]any{"headers": "Authorization: Bearer audit-secret"}}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "audit-secret") || !strings.Contains(string(b), "[REDACTED]") {
+		t.Fatalf("audit credential redaction failed: %s", b)
+	}
+}
+
+func TestWatchCancelsRunningAssessmentOnKillFile(t *testing.T) {
+	dir := t.TempDir()
+	kill := filepath.Join(dir, "kill")
+	log, err := Open(filepath.Join(dir, "audit.jsonl"), kill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	ctx, cancel := log.Watch(context.Background())
+	defer cancel()
+	if err := os.WriteFile(kill, []byte("operator stop"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("running assessment context was not canceled after kill file appeared")
 	}
 }

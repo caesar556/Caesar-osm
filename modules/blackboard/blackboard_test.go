@@ -2,6 +2,10 @@ package blackboard
 
 import (
 	"caesar-osm/modules/evidence"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -422,5 +426,124 @@ func TestUnifiedStateAndDestructiveResumeGate(t *testing.T) {
 	}
 	if loaded.PendingDestructive() != nil {
 		t.Fatalf("expected pending destructive marker cleared after confirmation")
+	}
+}
+
+func TestStateIntegrityAndCorruptionQuarantine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := New(path, "task", "127.0.0.1", []string{"127.0.0.1"})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dto map[string]any
+	if err := json.Unmarshal(data, &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto["schema_version"] != float64(currentStateSchemaVersion) || dto["integrity_sha256"] == "" {
+		t.Fatalf("saved state lacks schema/integrity metadata: %#v", dto)
+	}
+	dto["task"] = "modified without updating integrity"
+	corrupt, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("Load error = %v, want quarantined integrity failure", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt state remains at resume path, stat error = %v", err)
+	}
+	matches, err := filepath.Glob(path + ".corrupt.*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("quarantine files = %v, err = %v", matches, err)
+	}
+}
+
+func TestLoadRejectsFutureSchemaAndAcceptsLegacyState(t *testing.T) {
+	dir := t.TempDir()
+	futurePath := filepath.Join(dir, "future.json")
+	if err := os.WriteFile(futurePath, []byte(`{"schema_version":99,"task":"future"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(futurePath); err == nil || !strings.Contains(err.Error(), "newer than supported") {
+		t.Fatalf("future schema Load error = %v", err)
+	}
+	if _, err := os.Stat(futurePath); err != nil {
+		t.Fatalf("future schema should fail clearly without quarantine: %v", err)
+	}
+
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"task":"legacy","scope":"127.0.0.1","assets":["127.0.0.1"],"attempt":1,"status":"running"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(legacyPath)
+	if err != nil || legacy.Task() != "legacy" {
+		t.Fatalf("legacy Load = %#v, %v", legacy, err)
+	}
+}
+
+func TestLoadQuarantinesTruncatedState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"task":"truncated"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("Load error = %v, want quarantine", err)
+	}
+}
+
+func TestLoadQuarantinesNonObjectState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("Load error = %v, want quarantine", err)
+	}
+}
+
+func TestExecPersistenceRedactsCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := New(path, "task", "127.0.0.1", []string{"127.0.0.1"})
+	exec := state.AddExec("http_request", `GET /?access_token=query-secret`, "Authorization: Bearer output-secret", true, "127.0.0.1")
+	state.SetExecArgs(exec.ID, `{"password":"args-secret"}`)
+	state.UpsertHypothesis(HypothesisRecord{ID: "candidate-secret", Statement: `token="hypothesis-secret"`, Reason: "credential denied"})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, exposed := range []string{"query-secret", "output-secret", "args-secret", "hypothesis-secret"} {
+		if strings.Contains(string(data), exposed) {
+			t.Errorf("persisted state contains %q", exposed)
+		}
+	}
+}
+
+func TestLoadRedactsCredentialsFromLegacyState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.json")
+	legacy := `{"task":"task","scope":"127.0.0.1","assets":["127.0.0.1"],"attempt":1,"status":"running","execs":[{"id":"e1","tool":"fixture","input":"password=input-secret","out":"Authorization: Bearer output-secret","sha256":"legacy-hash","ran":true}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execs := state.Log()
+	if len(execs) != 1 || strings.Contains(execs[0].Input, "input-secret") || strings.Contains(execs[0].Out, "output-secret") {
+		t.Fatalf("legacy state was not redacted on load: %+v", execs)
+	}
+	if err := state.ValidateExecHashes(); err != nil {
+		t.Fatalf("redacted legacy output hash was not updated: %v", err)
 	}
 }

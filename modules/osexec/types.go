@@ -23,6 +23,7 @@ const (
 // Config configures an OS Execution Engine instance.
 type Config struct {
 	WorkDir             string
+	BwrapPath           string
 	HomeDir             string
 	ScriptsDir          string
 	SpillDir            string

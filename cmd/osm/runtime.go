@@ -31,6 +31,15 @@ import (
 	"caesar-osm/modules/tools"
 )
 
+const defaultTargetRequestRate = 10 // requests/packets per second when the engagement has no explicit rate.
+
+func effectiveTargetRequestRate(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return defaultTargetRequestRate
+}
+
 // App coordinates the OSM CLI, configuration, Blackboard sessions, and loop.Engine.
 type App struct {
 	cfg     config.Config
@@ -59,6 +68,8 @@ type App struct {
 	lastPrompt          string
 	lastAnswer          string
 	lastClip            string
+	exportParent        string
+	exportPending       bool
 	planMode            bool
 	activeCTF           bool
 	sessionAllowedTools map[string]bool
@@ -146,6 +157,7 @@ func (a *App) RunInteractive(ctx context.Context) int {
 			return code
 		}
 		a.waitActive(ctx)
+		a.promptPendingExport(ctx)
 	}
 }
 
@@ -278,6 +290,9 @@ func (a *App) handleSlash(ctx context.Context, input string) (exit bool, code in
 		_ = a.CancelActive()
 		return true, 0
 	case "/help":
+		if arg != "" {
+			a.ui.Info("Command-specific help is not available yet; showing the full command reference.")
+		}
 		a.showHelp()
 	case "/status":
 		a.showStatus()
@@ -339,6 +354,8 @@ func (a *App) handleSlash(ctx context.Context, input string) (exit bool, code in
 		a.showClip()
 	case "/export":
 		a.exportConversation(arg)
+	case "/save-session":
+		a.saveSessionCommand(arg)
 	case "/context":
 		a.showContext()
 	case "/compact":
@@ -420,6 +437,7 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 	a.mu.Lock()
 	st := a.state
 	a.mu.Unlock()
+	requestedExportParent := outputParentFromPrompt(prompt)
 
 	if st == nil {
 		scopeStr := cmp.Or(explicitScope, a.pendingScope)
@@ -445,6 +463,8 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 		a.state = newSt
 		a.audit = al
 		a.policy = pol
+		a.exportParent = requestedExportParent
+		a.exportPending = false
 		a.pendingScope = ""
 		a.msgs = nil
 		a.mu.Unlock()
@@ -460,6 +480,11 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 		}
 		st.AddTask(prompt)
 		_ = st.Save()
+		if requestedExportParent != "" {
+			a.mu.Lock()
+			a.exportParent = requestedExportParent
+			a.mu.Unlock()
+		}
 	}
 
 	bus := NewEventBus()
@@ -494,6 +519,7 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 
 		bus.EmitCritical(UIEvent{Kind: EvPhase, Text: "Autonomous Investigation Active"})
 		status, runErr := eng.Run(runCtx)
+		a.finishRunExport()
 		if strings.TrimSpace(eng.Answer) != "" {
 			a.mu.Lock()
 			a.lastAnswer = strings.TrimSpace(eng.Answer)
@@ -607,7 +633,6 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			// directory and per-session jail home are separately bound writable.
 			Hide: []string{
 				home, cwd, filepath.Join(dir, "jail-home"),
-				"/var/run/docker.sock", "/run/docker.sock", "/run/user",
 			},
 			Show: pathDirectories(os.Getenv("PATH")),
 			Net:  true,
@@ -633,7 +658,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			Accounts:      accounts,
 			Look:          true,
 			Headers:       rules.Headers,
-			Rate:          rules.Rate,
+			Rate:          effectiveTargetRequestRate(rules.Rate),
 			Callback:      cb,
 			OneBug:        rules.OneBug,
 			Done:          rules.Done,
@@ -655,7 +680,9 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		},
 	}
 	t.BindScopePolicy(pol)
-	_, _ = t.EnableOSEngine()
+	if _, err := t.EnableOSEngine(); err != nil {
+		a.ui.Warn("OS execution tools are unavailable: " + err.Error())
+	}
 
 	tier := exploitation.TierAutoSafe
 	switch strings.ToLower(a.cfg.ApprovalMode) {
@@ -1007,6 +1034,7 @@ Talk naturally (e.g. ` + "`hi`" + `, ` + "`explain SSRF`" + `) or describe an in
 - ` + "`/retry`" + ` — Re-run the last prompt
 - ` + "`/copy`" + ` — Copy the last assistant response to clipboard
 - ` + "`/export [file]`" + ` — Export conversation and findings to Markdown
+- ` + "`/save-session [parent]`" + ` — Copy the complete session, recon map, and evidence under a target-named folder
 - ` + "`/context`" + ` — Show context window budget and estimated tokens
 - ` + "`/compact`" + ` — Trim older chat messages to free context space
 - ` + "`/cost`" + ` — Show token usage and call counts per role

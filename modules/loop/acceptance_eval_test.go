@@ -97,6 +97,9 @@ func TestReviewerDualCheckAndAudit(t *testing.T) {
 	if dec2.Concurred || dec2.Status != "retest" {
 		t.Fatalf("expected fail-closed retest on invalid JSON, got %+v", dec2)
 	}
+	if dec2.CandidateStatus != "needs_human_review" || dec2.CorrelationID != dec.CorrelationID {
+		t.Fatalf("ambiguous review must retain a correlated human-review status: first=%+v second=%+v", dec, dec2)
+	}
 
 	raw, err := os.ReadFile(auditPath)
 	if err != nil || !strings.Contains(string(raw), `"kind":"reviewer_verdict"`) {
@@ -117,6 +120,45 @@ func TestRecordFailsClosedOnReviewerRejection(t *testing.T) {
 	v := eng.record(evidence.Verdict{Claim: "IDOR: Alice read Bob's data", OK: true, ExecID: ex.ID, Source: "evidence_gate"})
 	if v.OK || st.Proven(v.Claim) {
 		t.Fatalf("reviewer rejection must prevent promotion: verdict=%+v findings=%+v", v, st.Findings())
+	}
+	candidates := st.Hypotheses()
+	if len(candidates) != 1 || candidates[0].Status != "rejected" || candidates[0].CorrelationID != v.CorrelationID || len(candidates[0].EvidenceIDs) != 1 {
+		t.Fatalf("review decision and evidence must persist on the correlated candidate: verdict=%+v candidates=%+v", v, candidates)
+	}
+}
+
+func TestRecordPersistsTwoIndependentCandidateLifecycles(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st := blackboard.New(statePath, "two candidates", "fixture.test", []string{"fixture.test"})
+	first := st.AddExecForTarget("http_request", "fixture.test:8080", "GET /first", "first marker", true, "fixture.test")
+	second := st.AddExecForTarget("http_request", "fixture.test:8080", "GET /second", "second marker", true, "fixture.test")
+	eng := &Engine{
+		State: st,
+		Gateway: &model.RoleGateway{Providers: map[string]model.Provider{
+			model.RoleReviewer: stubReviewProvider{content: `{"decision":"concur","reason":"independent evidence confirms the claim"}`},
+		}},
+		Cfg: Config{Reviewer: ReviewerConfig{Mode: ReviewerModeAll}},
+	}
+	eng.record(evidence.Verdict{Claim: "first independent finding", OK: true, ExecID: first.ID, Source: "evidence_gate"})
+	eng.record(evidence.Verdict{Claim: "second independent finding", OK: true, ExecID: second.ID, Source: "evidence_gate"})
+	candidates := st.Hypotheses()
+	if len(candidates) != 2 || candidates[0].CorrelationID == candidates[1].CorrelationID {
+		t.Fatalf("independent claims should remain distinct candidates: %+v", candidates)
+	}
+	for _, candidate := range candidates {
+		if candidate.Status != "validated" || candidate.AssetRef != "fixture.test:8080" || candidate.ServiceIdentity != "http_request" || len(candidate.EvidenceIDs) != 1 {
+			t.Fatalf("candidate lifecycle is missing target, service, status or evidence: %+v", candidate)
+		}
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := blackboard.Load(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded := reloaded.Hypotheses(); len(loaded) != 2 || loaded[0].CorrelationID == "" || loaded[1].Status != "validated" {
+		t.Fatalf("candidate lifecycle did not survive a persisted-state reload: %+v", loaded)
 	}
 }
 

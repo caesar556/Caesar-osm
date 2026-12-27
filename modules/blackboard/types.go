@@ -43,14 +43,27 @@ type Failed struct {
 
 // HypothesisRecord persists a hypothesis summary in blackboard state without creating package cycles.
 type HypothesisRecord struct {
-	ID            string  `json:"id"`
-	AssetRef      string  `json:"asset_ref"`
-	VulnClass     string  `json:"vuln_class"`
-	Statement     string  `json:"statement"`
-	RequiredProof string  `json:"required_proof"`
-	Status        string  `json:"status"`
-	Confidence    float64 `json:"confidence,omitempty"`
-	Reason        string  `json:"reason,omitempty"`
+	ID              string    `json:"id"`
+	CorrelationID   string    `json:"correlation_id,omitempty"`
+	AssetRef        string    `json:"asset_ref"`
+	ServiceIdentity string    `json:"service_identity,omitempty"`
+	DiscoverySource string    `json:"discovery_source,omitempty"`
+	VulnClass       string    `json:"vuln_class"`
+	Statement       string    `json:"statement"`
+	RequiredProof   string    `json:"required_proof"`
+	Status          string    `json:"status"`
+	Confidence      float64   `json:"confidence,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	EvidenceIDs     []string  `json:"evidence_ids,omitempty"`
+	LastChangedAt   time.Time `json:"last_changed_at,omitempty"`
+}
+
+func cloneHypotheses(in []HypothesisRecord) []HypothesisRecord {
+	out := append([]HypothesisRecord(nil), in...)
+	for i := range out {
+		out[i].EvidenceIDs = append([]string(nil), in[i].EvidenceIDs...)
+	}
+	return out
 }
 
 // ResearchRecord persists a research provenance entry in blackboard state.
@@ -101,6 +114,8 @@ type State struct {
 // stateJSON is the stable state.json wire format.
 // Existing field names are kept for compatibility.
 type stateJSON struct {
+	SchemaVersion      int                     `json:"schema_version,omitempty"`
+	IntegritySHA256    string                  `json:"integrity_sha256,omitempty"`
 	Task               string                  `json:"task"`
 	Scope              string                  `json:"scope"`
 	Assets             []string                `json:"assets"`

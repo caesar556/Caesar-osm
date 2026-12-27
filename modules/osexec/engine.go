@@ -75,7 +75,10 @@ func New(cfg Config) (*Engine, error) {
 
 	bwrapOK := false
 	if !cfg.DisableBwrap {
-		bwrapOK = bwrapWorks()
+		if cfg.BwrapPath == "" {
+			cfg.BwrapPath = findBwrap()
+		}
+		bwrapOK = bwrapWorks(cfg.BwrapPath)
 	}
 	if cfg.Net && !bwrapOK {
 		return nil, errors.New("osexec: network execution requires Bubblewrap isolation")
@@ -102,11 +105,20 @@ func New(cfg Config) (*Engine, error) {
 	}, nil
 }
 
-func bwrapWorks() bool {
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		return false
+func findBwrap() string {
+	if path := strings.TrimSpace(os.Getenv("OSM_BWRAP")); path != "" {
+		return path
 	}
-	return exec.Command("bwrap", "--ro-bind", "/", "/", "--unshare-net", "true").Run() == nil
+	const osmPath = "/usr/local/libexec/osm-bwrap/bwrap"
+	if info, err := os.Stat(osmPath); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+		return osmPath
+	}
+	path, _ := exec.LookPath("bwrap")
+	return path
+}
+
+func bwrapWorks(path string) bool {
+	return path != "" && exec.Command(path, "--ro-bind", "/", "/", "--unshare-net", "true").Run() == nil
 }
 
 func (e *Engine) isolationMode() string {
@@ -395,7 +407,9 @@ func (e *Engine) buildCmd(ctx context.Context, cwd string, env, argv []string) (
 		if e.cfg.Net {
 			jail = append(jail, "--unshare-user", "--uid", fmt.Sprint(os.Getuid()), "--gid", fmt.Sprint(os.Getgid()))
 		}
-		jail = append(jail, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp")
+		// Runtime sockets (Docker, user bus, desktop services) are not part of
+		// the command sandbox and may not exist on every host.
+		jail = append(jail, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run")
 		for _, p := range e.cfg.Hide {
 			if st, err := os.Stat(p); err == nil && st.IsDir() {
 				jail = append(jail, "--tmpfs", p)
@@ -427,12 +441,10 @@ func (e *Engine) buildCmd(ctx context.Context, cwd string, env, argv []string) (
 		if e.prlimitOK {
 			jail = append(jail, "prlimit", "--data=4294967296", "--fsize=2147483648", "--")
 		}
-		prog = "bwrap"
+		prog = e.cfg.BwrapPath
 		if e.cfg.Net {
-			// This command is itself invoked from the scoped network jail, where
-			// the OSM profile launcher path may not be mounted by the outer bwrap.
-			// The host-facing launcher is still selected by PATH for the jail.
-			prog = "/usr/bin/bwrap"
+			// Keep the OSM-specific AppArmor profile for the nested process jail.
+			// The host root is mounted into the scoped jail, so this path remains visible.
 		}
 		args = append(jail, argv...)
 	} else {

@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+source "$ROOT_DIR/scripts/go-build-env.sh"
+
 OUT_DIR="${OSM_BIN_DIR:-$ROOT_DIR/bin}"
 OUT_BIN="$OUT_DIR/osm"
 

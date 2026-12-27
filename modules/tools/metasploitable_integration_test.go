@@ -22,7 +22,8 @@ import (
 )
 
 const metasploitableTarget = "172.18.0.2"
-const metasploitableRunDir = "/tmp/caesar-metasploitable-final-acceptance"
+
+var metasploitableRunDir = strings.TrimSpace(os.Getenv("OSM_METASPLOITABLE_RUN_DIR"))
 
 // TestMetasploitableGatedExploitationPaths is deliberately pinned to the
 // confirmed local lab target. It is opt-in so ordinary unit runs never touch
@@ -34,8 +35,11 @@ func TestMetasploitableGatedExploitationPaths(t *testing.T) {
 	} else if got != metasploitableTarget {
 		t.Fatalf("integration test is pinned to %s, got %s", metasploitableTarget, got)
 	}
-	if err := os.MkdirAll(metasploitableRunDir, 0o700); err != nil {
-		t.Fatal(err)
+	if metasploitableRunDir == "" {
+		t.Fatal("set OSM_METASPLOITABLE_RUN_DIR to a new, empty path; acceptance artifacts are never overwritten")
+	}
+	if err := os.Mkdir(metasploitableRunDir, 0o700); err != nil {
+		t.Fatalf("create fresh acceptance run directory (choose a new path; existing artifacts are preserved): %v", err)
 	}
 	work := filepath.Join(metasploitableRunDir, "workspace")
 	home := filepath.Join(metasploitableRunDir, "jail-home")
@@ -140,10 +144,10 @@ func TestMetasploitableGatedExploitationPaths(t *testing.T) {
 		"options": map[string]string{"RHOSTS": metasploitableTarget, "RPORT": "21", "TARGET": "1"},
 		"payload": "cmd/unix/interact",
 	})
-	// This payload deliberately opens an interactive shell session in
-	// msfconsole. Bound the handler lifetime so the test records session
-	// creation and then cleans up instead of waiting for the global timeout.
-	tl.Box.Timeout = 20 * time.Second
+	// A fresh per-run HOME makes Metasploit build its local metadata cache on
+	// first launch. Allow that bounded startup before evaluating whether the
+	// exploit created a session; the shorter 20-second cap expired during setup.
+	tl.Box.Timeout = 60 * time.Second
 	msfResult := tl.Call(ctx, "msf_exec", string(msfArgs))
 	tl.Box.Timeout = 3 * time.Minute
 	_ = recordAcceptanceExec(t, state, "msf_exec", msfResult.Input, msfResult.Out, msfResult.Ran, msfResult.Exit, sc.String())
@@ -203,7 +207,16 @@ print('SHELL_OUTPUT_END')`
 		t.Fatalf("persist exploit path evidence: %v", err)
 	}
 
-	limitations := "Both paths were attempted independently after Evidence Gate and Reviewer concurrence. Metasploit status: " + msfStatus + "; agent PoC status: " + pocStatus + ". Metasploit opened a command shell session, then its interactive console was stopped by the configured 20-second execution timeout; the PoC independently captured uid=0(root). The PoC source and raw outputs are persisted in this run directory."
+	limitations := fmt.Sprintf("Both paths were attempted independently after Evidence Gate and Reviewer concurrence. Metasploit status: %s; agent PoC status: %s. ", msfStatus, pocStatus)
+	if msfStatus == "SUCCESS" {
+		limitations += "Metasploit reported a command shell session before its bounded execution window ended. "
+	} else {
+		limitations += "Metasploit did not report a command shell session before it exited or its bounded execution window ended. "
+	}
+	if pocStatus == "SUCCESS" {
+		limitations += "The independent PoC captured uid=0(root). "
+	}
+	limitations += "The PoC source and raw outputs are persisted in this run directory."
 	msfOutputPath := filepath.Join(metasploitableRunDir, "metasploit-output.txt")
 	pocOutputPath := filepath.Join(metasploitableRunDir, "agent-poc-output.txt")
 	if err := os.WriteFile(msfOutputPath, []byte(msfResult.Out), 0o600); err != nil {
@@ -241,10 +254,16 @@ func writeMetasploitableReport(t *testing.T, discovery, module, reviewer, msfSta
 	t.Helper()
 	report := fmt.Sprintf(`# CAESAR OSM Metasploitable 2 final acceptance
 
-**Target:** %s  
-**TCP/UDP scope:** all ports 1–65535 on this host only  
-**Reviewer:** %s  
-**Metasploit:** %s  
+**Target:** %s
+
+**Authorized TCP/UDP scope:** all ports 1–65535 on this host only
+
+**Service probe in this run:** TCP/21 version detection; no UDP sweep in this test
+
+**Reviewer:** %s
+
+**Metasploit:** %s
+
 **Agent-written PoC:** %s
 
 ## Discovery evidence

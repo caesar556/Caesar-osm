@@ -18,6 +18,11 @@ func (e *Engine) attempt(ctx context.Context, resumed bool) (answer, stop string
 	if resumed {
 		task += "\n\n" + e.State.Summary(summaryChars)
 	}
+	if e.Tools != nil {
+		if guidance := e.Tools.Offer(ctx, task); guidance != "" {
+			task += "\n\n[OSM workflow guidance]\n" + guidance
+		}
+	}
 	if dom := e.intelDomain(); dom != "" {
 		if _, intelCtx, ierr := e.Intel.StartEngagement(dom, e.State.Scope(), e.State.Assets()); ierr == nil && intelCtx != "" {
 			task += "\n\n" + intelCtx

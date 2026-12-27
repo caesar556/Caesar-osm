@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"caesar-osm/modules/attackgraph"
 	"caesar-osm/modules/audit"
@@ -391,6 +392,8 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 	}
 	if v.OK && v.ExecID != "" && v.Source != "evidence_gate+reviewer" {
 		decision := e.ReviewClaim(context.Background(), v.Claim, []string{v.ExecID}, "", v.Confidence)
+		v.CorrelationID = decision.CorrelationID
+		v.CandidateStatus = decision.CandidateStatus
 		switch decision.Status {
 		case "concurred":
 			v.Source = "evidence_gate+reviewer"
@@ -403,7 +406,53 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 			v.Reason = "reviewer " + decision.Status + ": " + decision.Reason
 		}
 	}
+	if v.CorrelationID == "" {
+		v.CorrelationID = candidateCorrelationID(v.Claim, e.State.Scope())
+	}
+	if v.CandidateStatus == "" {
+		if v.OK {
+			v.CandidateStatus = "validated"
+		} else {
+			v.CandidateStatus = "rejected"
+		}
+	}
 	e.State.Find(v)
+	evidenceIDs := []string{}
+	assetRef := e.State.Scope()
+	serviceIdentity := ""
+	if v.ExecID != "" {
+		evidenceIDs = append(evidenceIDs, v.ExecID)
+		for _, execution := range e.State.Execs() {
+			if execution.ID == v.ExecID && execution.Target != "" {
+				assetRef = execution.Target
+				serviceIdentity = execution.Tool
+				break
+			}
+		}
+	}
+	e.State.UpsertHypothesis(blackboard.HypothesisRecord{
+		ID: v.CorrelationID, CorrelationID: v.CorrelationID, AssetRef: assetRef, ServiceIdentity: serviceIdentity,
+		DiscoverySource: "evidence_gate", Statement: v.Claim, Status: v.CandidateStatus,
+		Reason: v.Reason, EvidenceIDs: evidenceIDs, LastChangedAt: time.Now().UTC(),
+	})
+	if v.ExecID != "" && e.Tools != nil {
+		for _, recorded := range e.State.Execs() {
+			if recorded.ID != v.ExecID || recorded.ExecutionID == "" {
+				continue
+			}
+			if correlator, ok := e.Tools.ExecutionObserver.(interface {
+				Correlate(jobID, correlationID string) error
+			}); ok {
+				if err := correlator.Correlate(recorded.ExecutionID, v.CorrelationID); err != nil {
+					_ = e.auditWrite("correlation_link_failure", map[string]any{
+						"correlation_id": v.CorrelationID, "exec_id": v.ExecID,
+						"execution_job_id": recorded.ExecutionID, "reason": err.Error(),
+					})
+				}
+			}
+			break
+		}
+	}
 	if dom := e.intelDomain(); dom != "" {
 		if ws, err := e.Intel.Domain(dom, e.State.Scope()); err == nil {
 			if v.OK && v.ExecID != "" {
@@ -427,7 +476,8 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 			}
 		}
 	}
-	_ = e.auditWrite("verdict", map[string]any{"claim": v.Claim, "given": v.Given, "ok": v.OK, "exec_id": v.ExecID, "reason": v.Reason})
+	_ = e.auditWrite("verdict", map[string]any{"claim": v.Claim, "correlation_id": v.CorrelationID, "candidate_status": v.CandidateStatus,
+		"given": v.Given, "ok": v.OK, "exec_id": v.ExecID, "reason": v.Reason})
 	e.emit(Event{Kind: "verdict", Verdict: v})
 	e.SyncGraph()
 	return v

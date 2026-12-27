@@ -13,6 +13,7 @@ import (
 
 	"caesar-osm/modules/audit"
 	"caesar-osm/modules/blackboard"
+	"caesar-osm/modules/execution"
 	"caesar-osm/modules/scope"
 )
 
@@ -142,6 +143,11 @@ func OpenSession(runsDir, idOrPath string) (id, dir string, st *blackboard.State
 		dir = filepath.Dir(sp)
 	}
 	id = filepath.Base(dir)
+	journalPath := filepath.Join(dir, "execution-journal.jsonl")
+	unfinished, journalErr := execution.UnfinishedJobs(journalPath)
+	if journalErr != nil && !os.IsNotExist(journalErr) {
+		return "", "", nil, nil, nil, fmt.Errorf("session %s has an invalid execution journal: %w", id, journalErr)
+	}
 	st, err = blackboard.Load(sp)
 	if err != nil {
 		return "", "", nil, nil, nil, err
@@ -153,6 +159,40 @@ func OpenSession(runsDir, idOrPath string) (id, dir string, st *blackboard.State
 	al, err = audit.Open(filepath.Join(dir, "audit.jsonl"), filepath.Join(dir, "kill"))
 	if err != nil {
 		return "", "", nil, nil, nil, err
+	}
+	if len(unfinished) > 0 {
+		newReconciliations := 0
+		for _, job := range unfinished {
+			reason := "interrupted_execution: result unknown; inspect process state before retry"
+			input := "execution job " + job.JobID
+			reconciled := false
+			for _, previous := range st.Failed() {
+				if previous.Input == input && previous.Reason == reason {
+					reconciled = true
+					break
+				}
+			}
+			if reconciled {
+				continue
+			}
+			st.Block(input, reason)
+			if err := al.Write("resume_reconciliation", map[string]any{
+				"job_id": job.JobID, "tool": job.Tool, "worker": job.Worker,
+				"previous_state": job.State, "decision": "interrupted_result_unknown",
+				"reason": reason,
+			}); err != nil {
+				_ = al.Close()
+				return "", "", nil, nil, nil, fmt.Errorf("record interrupted job reconciliation: %w", err)
+			}
+			newReconciliations++
+		}
+		if newReconciliations > 0 {
+			st.SetStatus("incomplete")
+			if err := st.Save(); err != nil {
+				_ = al.Close()
+				return "", "", nil, nil, nil, fmt.Errorf("persist interrupted job reconciliation: %w", err)
+			}
+		}
 	}
 	return id, dir, st, al, pol, nil
 }

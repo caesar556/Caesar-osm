@@ -1,4 +1,3 @@
-
 package evidence
 
 // Obs represents one executed tool call.
@@ -34,38 +33,40 @@ type KindTemplate struct {
 
 // Verdict represents the verification result.
 type Verdict struct {
-    Claim      string  `json:"claim"`
-    Given      string  `json:"given,omitempty"`
-    OK         bool    `json:"ok"`
-    ExecID     string  `json:"exec_id,omitempty"`
-    Reason     string  `json:"reason,omitempty"`
-    Source     string  `json:"source,omitempty"`
-    Confidence float64 `json:"confidence,omitempty"`
-    Freshness  string  `json:"freshness,omitempty"`
-    Status     string  `json:"status,omitempty"`
-    FindingID  string  `json:"finding_id,omitempty"`
-    ObservedAt string  `json:"observed_at,omitempty"`
+	Claim           string  `json:"claim"`
+	Given           string  `json:"given,omitempty"`
+	OK              bool    `json:"ok"`
+	ExecID          string  `json:"exec_id,omitempty"`
+	Reason          string  `json:"reason,omitempty"`
+	Source          string  `json:"source,omitempty"`
+	Confidence      float64 `json:"confidence,omitempty"`
+	Freshness       string  `json:"freshness,omitempty"`
+	Status          string  `json:"status,omitempty"`
+	FindingID       string  `json:"finding_id,omitempty"`
+	CorrelationID   string  `json:"correlation_id,omitempty"`
+	CandidateStatus string  `json:"candidate_status,omitempty"`
+	ObservedAt      string  `json:"observed_at,omitempty"`
 }
 
 // Finding represents a security finding submitted for verification.
 type Finding struct {
-    ID             string   `json:"id"`
-    Type           string   `json:"type"`
-    Target         string   `json:"target"`
-    Scope          string   `json:"scope"`
-    Title          string   `json:"title"`
-    EvidenceIDs    []string `json:"evidence_ids"`
-    RequiredSignals []string `json:"required_signals"`
+	ID              string   `json:"id"`
+	Type            string   `json:"type"`
+	Target          string   `json:"target"`
+	Scope           string   `json:"scope"`
+	Title           string   `json:"title"`
+	EvidenceIDs     []string `json:"evidence_ids"`
+	RequiredSignals []string `json:"required_signals"`
 }
 
 // FindingResult contains the verification result and its evidence.
 type FindingResult struct {
-    FindingID         string   `json:"finding_id"`
-    Title             string   `json:"title"`
-    Status            string   `json:"status"`
-    Confirmed         bool     `json:"confirmed"`
-    Evidence          []string `json:"evidence"`
-    Missing           []string `json:"missing"`
-    Reason            string   `json:"reason"`
-    EvidenceSatisfied bool     `json:"evidence_satisfied"`
+	FindingID         string   `json:"finding_id"`
+	Title             string   `json:"title"`
+	Status            string   `json:"status"`
+	Confirmed         bool     `json:"confirmed"`
+	Evidence          []string `json:"evidence"`
+	Missing           []string `json:"missing"`
+	Reason            string   `json:"reason"`
+	EvidenceSatisfied bool     `json:"evidence_satisfied"`
 }

@@ -65,7 +65,8 @@ func JailWorks() bool {
 	if _, err := exec.LookPath("prlimit"); err != nil {
 		return false
 	}
-	return exec.Command("bwrap", "--ro-bind", "/", "/", "--unshare-net", "true").Run() == nil
+	bwrap, err := bwrapBinary()
+	return err == nil && exec.Command(bwrap, "--ro-bind", "/", "/", "--unshare-net", "true").Run() == nil
 }
 
 // Capped keeps the first 8 MiB of output and counts the rest, so a runaway command can't fill memory.
@@ -166,7 +167,9 @@ func (b Box) place(name, text string) error {
 
 // command: argv in the jail, in its own process group, which ctx's end kills whole.
 func (b Box) command(ctx context.Context, argv ...string) *exec.Cmd {
-	jail := []string{"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"}
+	// Runtime sockets (Docker, user bus, desktop services) stay out of the
+	// sandbox without requiring each optional socket path to exist on the host.
+	jail := []string{"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"}
 	for _, p := range b.Hide { // before the binds: Dir may sit inside a hidden folder
 		if st, err := os.Stat(p); err == nil && st.IsDir() {
 			jail = append(jail, "--tmpfs", p)
@@ -217,9 +220,12 @@ func (b Box) command(ctx context.Context, argv ...string) *exec.Cmd {
 	}
 	// a model command must not take the machine down (sft12 grew one past 16 GB): 4 GB heap, 2 GB files
 	jail = append(jail, "prlimit", "--data=4294967296", "--fsize=2147483648", "--")
-	prog, args := "bwrap", append(jail, argv...)
+	bwrap, err := bwrapBinary()
+	if err != nil {
+		return failedCommand(ctx, "(sandbox: "+err.Error()+")")
+	}
+	prog, args := bwrap, append(jail, argv...)
 	if b.Net {
-		var err error
 		if prog, args, err = b.netCommand(ctx, args); err != nil { // never fall back to the host's network
 			prog, args = "sh", []string{"-c", `echo "(network sandbox: $1)"; exit 125`, "sh", err.Error()}
 		}
@@ -230,6 +236,10 @@ func (b Box) command(ctx context.Context, argv ...string) *exec.Cmd {
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
+}
+
+func failedCommand(ctx context.Context, message string) *exec.Cmd {
+	return exec.CommandContext(ctx, "sh", "-c", `echo "$1"; exit 125`, "sh", message)
 }
 
 // Limit cuts s to MaxOut chars for the model, saving all of it to a spill file the note names. lost: bytes

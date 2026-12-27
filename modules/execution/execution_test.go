@@ -217,6 +217,103 @@ func TestFileJournalPersistsLifecycleAndFinalResult(t *testing.T) {
 	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("journal mode = %v, err %v", st.Mode().Perm(), err)
 	}
+	if err := VerifyJournal(path); err != nil {
+		t.Fatalf("fresh journal did not verify: %v", err)
+	}
+	if _, err := NewFileJournal(path); err != nil {
+		t.Fatalf("reopening valid journal failed: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(b), "captured", "tampered", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyJournal(path); err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+		t.Fatalf("tampered journal VerifyJournal error = %v", err)
+	}
+	if _, err := NewFileJournal(path); err == nil {
+		t.Fatal("reopening tampered journal succeeded")
+	}
+}
+
+func TestVerifyJournalRejectsTruncatedTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "execution-journal.jsonl")
+	if err := os.WriteFile(path, []byte(`{"job_id":"unfinished"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyJournal(path); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("VerifyJournal error = %v, want truncated record", err)
+	}
+}
+
+func TestFileJournalRedactsCredentialTextBeforePersisting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "execution-journal.jsonl")
+	j, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RecordResult(context.Background(), Job{ID: "job-secret", Tool: "fixture", Worker: "fixture", Input: "password=input-secret"}, Result{
+		State: Completed, Output: "Authorization: Bearer output-secret", Error: `{"token":"error-secret"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, exposed := range []string{"input-secret", "output-secret", "error-secret"} {
+		if strings.Contains(string(data), exposed) {
+			t.Errorf("journal contains %q", exposed)
+		}
+	}
+}
+
+func TestFileJournalContinuesLegacyAppendOnlyHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "execution-journal.jsonl")
+	legacy := []byte("{\"job_id\":\"old\",\"state\":\"completed\"}\n")
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Transition(context.Background(), Job{ID: "new", Tool: "test", Worker: "test"}, Created, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyJournal(path); err != nil {
+		t.Fatalf("legacy-prefix journal did not verify: %v", err)
+	}
+}
+
+func TestUnfinishedJobsUsesLatestJournalState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "execution-journal.jsonl")
+	j, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := Job{ID: "unfinished", Tool: "fixture", Worker: "fixture"}
+	if err := j.Transition(context.Background(), job, Created, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Transition(context.Background(), job, Running, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Correlate(job.ID, "candidate-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Transition(context.Background(), Job{ID: "finished", Tool: "fixture", Worker: "fixture"}, Completed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	unfinished, err := UnfinishedJobs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unfinished) != 1 || unfinished[0].JobID != "unfinished" || unfinished[0].State != Running {
+		t.Fatalf("unfinished jobs = %+v", unfinished)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(b), `"event":"candidate_link"`) || !strings.Contains(string(b), `"correlation_id":"candidate-fixture"`) {
+		t.Fatalf("candidate-to-execution correlation was not appended: err=%v journal=%s", err, b)
+	}
 }
 
 func mustScope(t *testing.T, raw string) scope.Scope {

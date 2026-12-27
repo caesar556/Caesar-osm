@@ -37,9 +37,10 @@ func TestFromGroupsAndVerifiesFindings(t *testing.T) {
 		"example.test",
 	)
 	st.Find(evidence.Verdict{
-		Claim:  "IDOR: alice can read bob's private data at GET https://example.test/api/users/2",
-		OK:     true,
-		ExecID: e1.ID,
+		Claim:         "IDOR: alice can read bob's private data at GET https://example.test/api/users/2",
+		OK:            true,
+		ExecID:        e1.ID,
+		CorrelationID: "candidate-fixture-1",
 	})
 	st.Find(evidence.Verdict{
 		Claim:  "IDOR: alice can read carol's private data at GET https://example.test/api/users/3",
@@ -64,6 +65,9 @@ func TestFromGroupsAndVerifiesFindings(t *testing.T) {
 	}
 	if fs[0].Proof != e1.ID {
 		t.Fatalf("expected proof %s, got %q", e1.ID, fs[0].Proof)
+	}
+	if fs[0].CorrelationID != "candidate-fixture-1" {
+		t.Fatalf("correlation ID was not carried from persisted verdict: %+v", fs[0])
 	}
 }
 
@@ -93,20 +97,31 @@ func TestFromClaimsRejectsUnverifiedAndBuildsReport(t *testing.T) {
 
 	st := blackboard.New("", "audit", "example.test", []string{"https://example.test"})
 	st.SetStatus("cap-reached")
+	st.UpsertHypothesis(blackboard.HypothesisRecord{ID: "candidate-review", CorrelationID: "candidate-review", Status: "needs_human_review"})
 	rep := BuildReport(st, ReportOptions{
 		Endpoints:   3,
 		Limitations: []string{"2 coverage cells untested"},
 		ExploitationResults: []ExploitationResult{{Finding: "fixture IDOR", Path: "Metasploit", Status: "NOT_APPLICABLE", Reason: "no suitable module"},
-			{Finding: "fixture IDOR", Path: "agent-written PoC", Status: "SUCCESS", Command: "python3 poc.py", Source: "print('verified')", Output: "verified", Effect: "cross-account marker returned"}},
+			{Finding: "fixture IDOR", Path: "agent-written PoC", Status: "SUCCESS", Command: "python3 poc.py", Source: "print('verified')", Output: "verified\nAuthorization: Bearer report-secret", Effect: "cross-account marker returned"}},
 	})
-	if rep.Limitations == "" || !strings.Contains(rep.Limitations, "cap-reached") {
+	if rep.StateSchemaVersion != 1 {
+		t.Fatalf("report state schema version = %d, want 1", rep.StateSchemaVersion)
+	}
+	if rep.Limitations == "" || !strings.Contains(rep.Limitations, "cap-reached") || !strings.Contains(rep.Limitations, "need human review") {
 		t.Fatalf("expected limitations to include cap-reached, got %q", rep.Limitations)
 	}
 
 	md, err := WriteReport("out.md", rep, "2.0.0")
-	if err != nil || !strings.Contains(string(md), "## Limitations") || !strings.Contains(string(md), "## Exploitation Results") ||
+	if err != nil || !strings.Contains(string(md), "State schema version: 1") || !strings.Contains(string(md), "## Limitations") || !strings.Contains(string(md), "need human review") || !strings.Contains(string(md), "## Exploitation Results") ||
 		!strings.Contains(string(md), "NOT_APPLICABLE") || !strings.Contains(string(md), "cross-account marker returned") || !strings.Contains(string(md), "print('verified')") {
 		t.Fatalf("WriteReport md failed: err=%v out=%s", err, string(md))
+	}
+	if strings.Contains(string(md), "report-secret") {
+		t.Fatalf("Markdown report exposed credential: %s", md)
+	}
+	jsonReport, err := WriteReport("out.json", rep, "2.0.0")
+	if err != nil || strings.Contains(string(jsonReport), "report-secret") {
+		t.Fatalf("JSON report exposed credential or failed: err=%v out=%s", err, jsonReport)
 	}
 
 	sarifBytes, err := Write("out.sarif", fs, "2.0.0")

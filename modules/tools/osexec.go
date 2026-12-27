@@ -20,12 +20,17 @@ const (
 // EnableOSEngine creates an osexec.Engine from t.Box and t.Policy() and registers
 // os_exec, os_script, os_proc, and os_env through ToolRegistry.
 func (t *Tools) EnableOSEngine() (*osexec.Engine, error) {
+	bwrap, err := bwrapBinary()
+	if err != nil {
+		return nil, err
+	}
 	workDir := t.Box.Dir
 	if strings.TrimSpace(workDir) == "" {
 		workDir = t.Box.Home
 	}
 	eng, err := osexec.New(osexec.Config{
 		WorkDir:             workDir,
+		BwrapPath:           bwrap,
 		HomeDir:             t.Box.Home,
 		SpillDir:            t.Box.Spill,
 		DefaultTimeout:      t.Box.Timeout,

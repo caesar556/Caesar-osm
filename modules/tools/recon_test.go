@@ -233,6 +233,29 @@ func TestSubdomainsFromEveryTool(t *testing.T) {
 	}
 }
 
+func TestCompleteSubdomainResultsAreSavedAsArtifacts(t *testing.T) {
+	runDir := t.TempDir()
+	tl := newFiles(t)
+	tl.Extra = &Extra{RunDir: runDir}
+	dir, err := tl.saveSubdomainArtifacts("example.com", [][]string{{"a.example.com", "b.example.com"}}, []error{nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"subfinder.txt": "a.example.com\nb.example.com",
+		"all.txt":       "a.example.com\nb.example.com",
+		"manifest.json": `"unique_names": 2`,
+	} {
+		b, err := os.ReadFile(filepath.Join(dir, path))
+		if err != nil || !strings.Contains(string(b), want) {
+			t.Errorf("artifact %s: content=%q err=%v", path, b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "recon-data", "example.com", "bbot.txt")); err != nil {
+		t.Errorf("missing per-source artifact: %v", err)
+	}
+}
+
 func TestPortsStayInScopeAndNameServices(t *testing.T) {
 	needNet(t)
 	if _, err := exec.LookPath("nmap"); err != nil {
@@ -349,6 +372,13 @@ func TestAWishForReconOpensTheMap(t *testing.T) {
 	}
 	if again := tl.Offer(context.Background(), "go on with the recon"); strings.Contains(again, "Work in rounds") || !strings.Contains(again, "Open leads") {
 		t.Error(again)
+	}
+
+	investigation := newFiles(t)
+	investigation.Extra = &Extra{ReconDir: t.TempDir()}
+	how = investigation.Offer(context.Background(), "Investigate example.com")
+	if !strings.Contains(how, "public subdomain and certificate lookups") || !investigation.Loaded("recon_lookup") {
+		t.Fatalf("investigation guidance/tools not offered: %q", how)
 	}
 }
 

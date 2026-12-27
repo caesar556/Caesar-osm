@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +12,14 @@ import (
 	"time"
 
 	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/secrets"
 )
+
+const CurrentSchemaVersion = 1
+
+const currentStateSchemaVersion = CurrentSchemaVersion
+
+var errStateIntegrity = errors.New("blackboard: state integrity check failed")
 
 func clonePending(p *PendingDestructive) *PendingDestructive {
 	if p == nil {
@@ -22,7 +30,8 @@ func clonePending(p *PendingDestructive) *PendingDestructive {
 }
 
 func (s *State) toJSONLocked() stateJSON {
-	return stateJSON{
+	return sanitizeStateDTO(stateJSON{
+		SchemaVersion:      currentStateSchemaVersion,
 		Task:               s.task,
 		Scope:              s.scope,
 		Assets:             cloneStrings(s.assets),
@@ -35,10 +44,98 @@ func (s *State) toJSONLocked() stateJSON {
 		Tasks:              cloneTasks(s.tasks),
 		Graph:              s.graph,
 		Coverage:           append([]coverage.CoverageCell(nil), s.coverage...),
-		Hypotheses:         append([]HypothesisRecord(nil), s.hypotheses...),
+		Hypotheses:         cloneHypotheses(s.hypotheses),
 		Research:           append([]ResearchRecord(nil), s.research...),
 		PendingDestructive: clonePending(s.pendingDestructive),
+	})
+}
+
+func sanitizeStateDTO(dto stateJSON) stateJSON {
+	dto.Task, dto.Scope = secrets.Text(dto.Task), secrets.Text(dto.Scope)
+	for i := range dto.Assets {
+		dto.Assets[i] = secrets.Text(dto.Assets[i])
 	}
+	for i := range dto.Execs {
+		dto.Execs[i].Tool = secrets.Text(dto.Execs[i].Tool)
+		dto.Execs[i].Target = secrets.Text(dto.Execs[i].Target)
+		dto.Execs[i].Input = secrets.Text(dto.Execs[i].Input)
+		dto.Execs[i].Args = secrets.Text(dto.Execs[i].Args)
+		dto.Execs[i].Out = secrets.Text(dto.Execs[i].Out)
+		dto.Execs[i].Scope = secrets.Text(dto.Execs[i].Scope)
+		sum := sha256.Sum256([]byte(dto.Execs[i].Out))
+		dto.Execs[i].SHA256 = hex.EncodeToString(sum[:])
+	}
+	for i := range dto.Findings {
+		dto.Findings[i].Claim = secrets.Text(dto.Findings[i].Claim)
+		dto.Findings[i].Given = secrets.Text(dto.Findings[i].Given)
+		dto.Findings[i].Reason = secrets.Text(dto.Findings[i].Reason)
+		dto.Findings[i].Source = secrets.Text(dto.Findings[i].Source)
+		dto.Findings[i].FindingID = secrets.Text(dto.Findings[i].FindingID)
+	}
+	for i := range dto.Hypotheses {
+		dto.Hypotheses[i].AssetRef = secrets.Text(dto.Hypotheses[i].AssetRef)
+		dto.Hypotheses[i].ServiceIdentity = secrets.Text(dto.Hypotheses[i].ServiceIdentity)
+		dto.Hypotheses[i].DiscoverySource = secrets.Text(dto.Hypotheses[i].DiscoverySource)
+		dto.Hypotheses[i].Statement = secrets.Text(dto.Hypotheses[i].Statement)
+		dto.Hypotheses[i].RequiredProof = secrets.Text(dto.Hypotheses[i].RequiredProof)
+		dto.Hypotheses[i].Reason = secrets.Text(dto.Hypotheses[i].Reason)
+		dto.Hypotheses[i].EvidenceIDs = append([]string(nil), dto.Hypotheses[i].EvidenceIDs...)
+		for j := range dto.Hypotheses[i].EvidenceIDs {
+			dto.Hypotheses[i].EvidenceIDs[j] = secrets.Text(dto.Hypotheses[i].EvidenceIDs[j])
+		}
+	}
+	for i := range dto.Failed {
+		dto.Failed[i].Input = secrets.Text(dto.Failed[i].Input)
+		dto.Failed[i].Reason = secrets.Text(dto.Failed[i].Reason)
+	}
+	for i := range dto.Tasks {
+		dto.Tasks[i].Text = secrets.Text(dto.Tasks[i].Text)
+	}
+	for i := range dto.Coverage {
+		c := &dto.Coverage[i]
+		c.Asset, c.Endpoint = secrets.Text(c.Asset), secrets.Text(c.Endpoint)
+		c.Parameter, c.VulnClass = secrets.Text(c.Parameter), secrets.Text(c.VulnClass)
+		c.Playbook, c.Technology = secrets.Text(c.Playbook), secrets.Text(c.Technology)
+		c.Reason, c.Outcome = secrets.Text(c.Reason), secrets.Text(c.Outcome)
+		c.Assessment, c.BlockedInput = secrets.Text(c.Assessment), secrets.Text(c.BlockedInput)
+		for j := range c.Evidence {
+			c.Evidence[j].ExecID = secrets.Text(c.Evidence[j].ExecID)
+		}
+	}
+	for i := range dto.Graph.Assets {
+		n := &dto.Graph.Assets[i]
+		n.ID, n.Kind, n.Value = secrets.Text(n.ID), secrets.Text(n.Kind), secrets.Text(n.Value)
+		for key, value := range n.Fingerprint {
+			n.Fingerprint[key] = secrets.Text(value)
+		}
+		for j := range n.Guards {
+			n.Guards[j] = secrets.Text(n.Guards[j])
+		}
+	}
+	for i := range dto.Graph.AssetEdges {
+		e := &dto.Graph.AssetEdges[i]
+		e.From, e.To, e.Kind = secrets.Text(e.From), secrets.Text(e.To), secrets.Text(e.Kind)
+	}
+	for i := range dto.Graph.Exploration {
+		n := &dto.Graph.Exploration[i]
+		n.ID, n.Kind, n.Ref, n.ExecID = secrets.Text(n.ID), secrets.Text(n.Kind), secrets.Text(n.Ref), secrets.Text(n.ExecID)
+	}
+	for i := range dto.Graph.ExplorationEdges {
+		e := &dto.Graph.ExplorationEdges[i]
+		e.From, e.To, e.Kind = secrets.Text(e.From), secrets.Text(e.To), secrets.Text(e.Kind)
+	}
+	for i := range dto.Research {
+		dto.Research[i].Query = secrets.Text(dto.Research[i].Query)
+		dto.Research[i].Source = secrets.Text(dto.Research[i].Source)
+		dto.Research[i].URL = secrets.Text(dto.Research[i].URL)
+		dto.Research[i].Claim = secrets.Text(dto.Research[i].Claim)
+	}
+	if dto.PendingDestructive != nil {
+		dto.PendingDestructive.Tool = secrets.Text(dto.PendingDestructive.Tool)
+		dto.PendingDestructive.Input = secrets.Text(dto.PendingDestructive.Input)
+		dto.PendingDestructive.Target = secrets.Text(dto.PendingDestructive.Target)
+	}
+	return dto
 }
 
 // MarshalJSON serializes the state under its lock.
@@ -60,6 +157,21 @@ func (s *State) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &dto); err != nil {
 		return err
 	}
+	if dto.SchemaVersion > currentStateSchemaVersion {
+		return fmt.Errorf("blackboard: state schema version %d is newer than supported version %d", dto.SchemaVersion, currentStateSchemaVersion)
+	}
+	if dto.IntegritySHA256 != "" {
+		want := dto.IntegritySHA256
+		dto.IntegritySHA256 = ""
+		canonical, err := json.Marshal(dto)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(canonical)
+		if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
+			return errStateIntegrity
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -70,13 +182,14 @@ func (s *State) UnmarshalJSON(data []byte) error {
 	s.attempt = dto.Attempt
 	s.steps = dto.Steps
 	s.status = dto.Status
+	dto = sanitizeStateDTO(dto)
 	s.execs = cloneExecs(dto.Execs)
 	s.findings = cloneVerdicts(dto.Findings)
 	s.failed = cloneFailed(dto.Failed)
 	s.tasks = cloneTasks(dto.Tasks)
 	s.graph = dto.Graph
 	s.coverage = append([]coverage.CoverageCell(nil), dto.Coverage...)
-	s.hypotheses = append([]HypothesisRecord(nil), dto.Hypotheses...)
+	s.hypotheses = cloneHypotheses(dto.Hypotheses)
 	s.research = append([]ResearchRecord(nil), dto.Research...)
 	s.pendingDestructive = clonePending(dto.PendingDestructive)
 
@@ -138,9 +251,15 @@ func Load(path string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isMalformedState(data) {
+		return nil, quarantineState(path, errors.New("state root is not a JSON object"))
+	}
 
 	s := &State{path: path}
 	if err := json.Unmarshal(data, s); err != nil {
+		if errors.Is(err, errStateIntegrity) || isMalformedState(data) {
+			return nil, quarantineState(path, err)
+		}
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 
@@ -149,6 +268,19 @@ func Load(path string) (*State, error) {
 	}
 
 	return s, nil
+}
+
+func quarantineState(path string, cause error) error {
+	quarantine := path + ".corrupt." + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if moveErr := os.Rename(path, quarantine); moveErr != nil {
+		return fmt.Errorf("%s: invalid persisted state (%v); quarantine failed: %w", path, cause, moveErr)
+	}
+	return fmt.Errorf("%s: invalid persisted state quarantined at %s: %w", path, quarantine, cause)
+}
+
+func isMalformedState(data []byte) bool {
+	trimmed := strings.TrimSpace(string(data))
+	return !json.Valid(data) || len(trimmed) == 0 || trimmed[0] != '{'
 }
 
 // Save writes state atomically using a temporary file, fsync and rename.
@@ -168,7 +300,15 @@ func (s *State) Save() error {
 		return fmt.Errorf("blackboard state path is empty")
 	}
 
-	data, err := json.MarshalIndent(s.toJSONLocked(), "", " ")
+	dto := s.toJSONLocked()
+	dto.IntegritySHA256 = ""
+	canonical, err := json.Marshal(dto)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(canonical)
+	dto.IntegritySHA256 = hex.EncodeToString(sum[:])
+	data, err := json.MarshalIndent(dto, "", " ")
 	if err != nil {
 		return err
 	}
@@ -232,6 +372,7 @@ func (s *State) AddExecForTarget(
 	ran bool,
 	scope string,
 ) Exec {
+	input, out = secrets.Text(input), secrets.Text(out)
 	if s == nil {
 		return Exec{}
 	}

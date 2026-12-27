@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"caesar-osm/modules/config"
+	"caesar-osm/modules/tools"
 )
 
 func main() {
@@ -20,6 +21,7 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("osm", flag.ContinueOnError)
 	cfgPathFlag := fs.String("config", "", "path to config.json (default ~/.osm/config.json)")
 	initCfgFlag := fs.Bool("init-config", false, "initialize default config.json if missing and exit")
+	netSandboxFlag := fs.Bool("check-network-sandbox", false, "check the complete scoped network jail and exit")
 	testProvFlag := fs.String("test-provider", "", "test connectivity to a configured provider (or 'active') and exit")
 	providersFlag := fs.Bool("providers", false, "list configured providers and role assignments and exit")
 	sessionsFlag := fs.Bool("sessions", false, "list saved Blackboard investigation sessions and exit")
@@ -35,6 +37,14 @@ func run(args []string) int {
 
 	if *versionFlag {
 		fmt.Printf("caesar-osm %s\n", appVersion)
+		return 0
+	}
+	if *netSandboxFlag {
+		if err := tools.NetJailWorks(); err != nil {
+			fmt.Fprintf(os.Stderr, "network sandbox unavailable: %v\n", err)
+			return 1
+		}
+		fmt.Println("scoped network sandbox ready")
 		return 0
 	}
 

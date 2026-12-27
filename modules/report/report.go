@@ -13,11 +13,13 @@ import (
 
 	"caesar-osm/modules/blackboard"
 	"caesar-osm/modules/evidence"
+	"caesar-osm/modules/secrets"
 )
 
 // Finding is one verified vulnerability. Multiple proofs of the same kind and endpoint
 // shape are grouped into a single Finding.
 type Finding struct {
+	CorrelationID  string   `json:"correlation_id,omitempty"`
 	Title          string   `json:"title"`
 	Kind           string   `json:"kind"`
 	CWE            string   `json:"cwe"`
@@ -45,6 +47,7 @@ type AttackSurfaceSummary struct {
 
 // Report is the complete structured engagement report (19-REPORTING-SYSTEM.md).
 type Report struct {
+	StateSchemaVersion  int                  `json:"state_schema_version"`
 	ExecutiveSummary    string               `json:"executive_summary"`
 	Scope               string               `json:"scope"`
 	Methodology         string               `json:"methodology"`
@@ -288,7 +291,7 @@ func From(st *blackboard.State) []Finding {
 			if v.Status == "reviewer_concurred" {
 				reviewerStatus = "concurred"
 			}
-			addFinding(&out, k, val, v.Claim, v.ExecID, e, reviewerStatus)
+			addFinding(&out, k, val, v.Claim, v.ExecID, e, reviewerStatus, v.CorrelationID)
 			break
 		}
 	}
@@ -334,18 +337,21 @@ func FromClaims(claims []evidence.Claim, obs []evidence.Obs) ([]Finding, []evide
 		}
 		o := obsByID[v.ExecID]
 		e := blackboard.Exec{ID: o.ID, Input: o.Input, Out: o.Out, Ran: !o.Blocked}
-		addFinding(&out, *matched, c.Fields, c.Statement, v.ExecID, e, "unreviewed")
+		addFinding(&out, *matched, c.Fields, c.Statement, v.ExecID, e, "unreviewed", "")
 	}
 	slices.SortStableFunc(out, func(a, b Finding) int { return strings.Compare(b.Score, a.Score) })
 	return out, verdicts
 }
 
-func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID string, e blackboard.Exec, reviewerStatus string) {
+func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID string, e blackboard.Exec, reviewerStatus, correlationID string) {
 	where := val["method"] + " " + shape(val["url"])
 	if i := slices.IndexFunc(*out, func(f Finding) bool { return f.Kind == k.id && f.Where == where }); i >= 0 {
 		(*out)[i].Claims = append((*out)[i].Claims, claimText)
 		if !slices.Contains((*out)[i].URLs, val["url"]) {
 			(*out)[i].URLs = append((*out)[i].URLs, val["url"])
+		}
+		if (*out)[i].CorrelationID == "" {
+			(*out)[i].CorrelationID = correlationID
 		}
 		return
 	}
@@ -359,6 +365,7 @@ func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID
 		"$request", request(val, e.Input),
 	)
 	f := Finding{
+		CorrelationID:  correlationID,
 		Title:          r.Replace(k.title),
 		Kind:           k.id,
 		CWE:            k.cwe,
@@ -414,6 +421,30 @@ func BuildReport(st *blackboard.State, opts ReportOptions) Report {
 	}
 
 	lims := slices.Clone(opts.Limitations)
+	if st != nil {
+		humanReview := 0
+		deferred := 0
+		blocked := 0
+		for _, candidate := range st.Hypotheses() {
+			switch candidate.Status {
+			case "needs_human_review":
+				humanReview++
+			case "deferred", "inconclusive", "exhausted":
+				deferred++
+			case "blocked":
+				blocked++
+			}
+		}
+		if humanReview > 0 {
+			lims = append(lims, fmt.Sprintf("%d candidate(s) need human review", humanReview))
+		}
+		if deferred > 0 {
+			lims = append(lims, fmt.Sprintf("%d candidate(s) remain deferred, inconclusive, or exhausted", deferred))
+		}
+		if blocked > 0 {
+			lims = append(lims, fmt.Sprintf("%d candidate(s) were blocked", blocked))
+		}
+	}
 	if status != "" && status != "solved" && status != "completed" {
 		lims = append(lims, "Investigation ended with status: "+status)
 	}
@@ -441,9 +472,10 @@ func BuildReport(st *blackboard.State, opts ReportOptions) Report {
 	}
 
 	return Report{
-		ExecutiveSummary: execSummary,
-		Scope:            scope,
-		Methodology:      methodology,
+		StateSchemaVersion: blackboard.CurrentSchemaVersion,
+		ExecutiveSummary:   execSummary,
+		Scope:              scope,
+		Methodology:        methodology,
 		AttackSurface: AttackSurfaceSummary{
 			Assets:    assets,
 			Endpoints: endpoints,
@@ -499,6 +531,7 @@ func Write(file string, fs []Finding, version string) ([]byte, error) {
 
 // WriteReport renders a full Report in .json, .sarif, or Markdown format.
 func WriteReport(file string, rep Report, version string) ([]byte, error) {
+	rep = sanitizeReport(rep)
 	switch strings.ToLower(filepath.Ext(file)) {
 	case ".json":
 		return json.MarshalIndent(rep, "", "  ")
@@ -507,6 +540,7 @@ func WriteReport(file string, rep Report, version string) ([]byte, error) {
 	}
 	var b strings.Builder
 	b.WriteString("# Security Investigation Report\n\n")
+	fmt.Fprintf(&b, "State schema version: %d\n\n", rep.StateSchemaVersion)
 	fmt.Fprintf(&b, "## Executive Summary\n\n%s\n\n", rep.ExecutiveSummary)
 	if rep.Scope != "" {
 		fmt.Fprintf(&b, "## Scope\n\n`%s`\n\n", rep.Scope)
@@ -561,6 +595,60 @@ func WriteReport(file string, rep Report, version string) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
+func sanitizeReport(rep Report) Report {
+	rep.ExecutiveSummary = secrets.Text(rep.ExecutiveSummary)
+	rep.Scope = secrets.Text(rep.Scope)
+	rep.Methodology = secrets.Text(rep.Methodology)
+	rep.Limitations = secrets.Text(rep.Limitations)
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		f.Title = secrets.Text(f.Title)
+		f.Where = secrets.Text(f.Where)
+		f.Impact = secrets.Text(f.Impact)
+		f.Fix = secrets.Text(f.Fix)
+		f.Proof = secrets.Text(f.Proof)
+		f.Evidence = secrets.Text(f.Evidence)
+		f.ReviewerNote = secrets.Text(f.ReviewerNote)
+		for j := range f.URLs {
+			f.URLs[j] = secrets.Text(f.URLs[j])
+		}
+		for j := range f.Steps {
+			f.Steps[j] = secrets.Text(f.Steps[j])
+		}
+		for j := range f.Claims {
+			f.Claims[j] = secrets.Text(f.Claims[j])
+		}
+	}
+	for i := range rep.ExploitationResults {
+		x := &rep.ExploitationResults[i]
+		x.Finding = secrets.Text(x.Finding)
+		x.Module = secrets.Text(x.Module)
+		x.Command = secrets.Text(x.Command)
+		x.Source = secrets.Text(x.Source)
+		x.Output = secrets.Text(x.Output)
+		x.Effect = secrets.Text(x.Effect)
+		x.Reason = secrets.Text(x.Reason)
+	}
+	for i := range rep.ResearchRefs {
+		r := &rep.ResearchRefs[i]
+		r.Title = secrets.Text(r.Title)
+		r.URL = secrets.Text(r.URL)
+		r.Applicability = secrets.Text(r.Applicability)
+		r.Rationale = secrets.Text(r.Rationale)
+		r.NextStep = secrets.Text(r.NextStep)
+		for j := range r.FixedVersions {
+			r.FixedVersions[j] = secrets.Text(r.FixedVersions[j])
+		}
+		for j := range r.Missing {
+			r.Missing[j] = secrets.Text(r.Missing[j])
+		}
+		for j := range r.Conflicts {
+			r.Conflicts[j] = secrets.Text(r.Conflicts[j])
+		}
+	}
+	return rep
+}
+
 func markdown(fs []Finding) string {
 	var b strings.Builder
 	for i, f := range fs {
@@ -569,6 +657,9 @@ func markdown(fs []Finding) string {
 		}
 		fmt.Fprintf(&b, "# %s\n\n**Severity:** %s (CVSS %s, `%s`; a starting point, adjust it to what the data is worth)  \n**Weakness:** %s",
 			f.Title, f.Severity, f.Score, f.Vector, f.CWE)
+		if f.CorrelationID != "" {
+			fmt.Fprintf(&b, "  \n**Correlation ID:** `%s`", f.CorrelationID)
+		}
 		if f.ReviewerStatus != "" {
 			fmt.Fprintf(&b, "  \n**Reviewer:** %s", f.ReviewerStatus)
 		}
@@ -612,7 +703,7 @@ func sarif(fs []Finding, version string) ([]byte, error) {
 			"message":             obj{"text": f.Title + "\n\n" + strings.Join(f.Steps, "\n") + "\n\n" + f.Impact},
 			"locations":           at,
 			"partialFingerprints": obj{"osm/v1": f.Kind + " " + f.Where},
-			"properties":          obj{"proof": f.Proof, "evidence": f.Evidence, "reviewer_status": f.ReviewerStatus},
+			"properties":          obj{"proof": f.Proof, "evidence": f.Evidence, "reviewer_status": f.ReviewerStatus, "correlation_id": f.CorrelationID},
 		})
 	}
 	return json.MarshalIndent(obj{

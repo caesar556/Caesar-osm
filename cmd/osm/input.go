@@ -53,10 +53,11 @@ var slashMenuItems = []SlashItem{
 	{Label: "/doctor", Detail: "check model server, sandbox, config, skills, and CLI tools"},
 	{Label: "/skills", Detail: "list playbooks in ./skills and ~/.osm/skills"},
 	{Label: "/lessons", Detail: "[forget NAME]  list or remove learned lessons (~/.osm/lessons)"},
-	{Label: "/memory", Detail: "[show | add <note> | forget <N> | clear]  persistent notes"},
+	{Label: "/memory", Detail: "[show | add <note> | clear]  persistent notes"},
 	{Label: "/report", Detail: "[FILE]  export verified findings (.md, .json, .sarif)"},
 	{Label: "/writeup", Detail: "[FILE]  write a security report or CTF writeup"},
 	{Label: "/export", Detail: "[FILE]  export conversation and findings as Markdown"},
+	{Label: "/save-session", Detail: "[PARENT]  save full recon and session data under TARGET/SESSION-ID"},
 	{Label: "/jobs", Detail: "[stop N]  list or stop background OS/agent jobs"},
 	{Label: "/agents", Detail: "[N | stop N | max N]  inspect or control helper agents"},
 	{Label: "/checkpoint", Detail: "save a snapshot of the working directory"},
@@ -70,7 +71,7 @@ var slashMenuItems = []SlashItem{
 	{Label: "/update-tools", Detail: "update installed pentest/recon CLI tools"},
 	{Label: "/pause", Detail: "stop the active investigation and save state"},
 	{Label: "/version", Detail: "show version"},
-	{Label: "/help", Detail: "[command]  list commands or show an example"},
+	{Label: "/help", Detail: "list commands and examples"},
 	{Label: "/exit", Detail: "quit OSM"},
 }
 

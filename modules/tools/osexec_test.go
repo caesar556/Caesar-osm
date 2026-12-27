@@ -17,7 +17,7 @@ import (
 	"caesar-osm/modules/scope"
 )
 
-const metasploitableRunDir = "/tmp/caesar-metasploitable-final-acceptance"
+var metasploitableRunDir = strings.TrimSpace(os.Getenv("OSM_METASPLOITABLE_RUN_DIR"))
 
 func TestEnableOSEngineNeverUsesDirectFallback(t *testing.T) {
 	sc, err := scope.Parse("127.0.0.1")
@@ -55,6 +55,12 @@ func TestMetasploitableFullTCPAndUDPPortScans(t *testing.T) {
 	}
 	if err := NetJailWorks(); err != nil {
 		t.Fatalf("scoped network jail unavailable: %v", err)
+	}
+	if metasploitableRunDir == "" {
+		t.Fatal("set OSM_METASPLOITABLE_RUN_DIR to a fresh, empty path; existing acceptance artifacts are never overwritten")
+	}
+	if err := os.Mkdir(metasploitableRunDir, 0o700); err != nil {
+		t.Fatalf("create fresh scan artifact directory: %v", err)
 	}
 	sc, err := scope.Parse(target)
 	if err != nil {
@@ -121,9 +127,6 @@ print('UDP_ERRORS='+str(results.count('error')))`
 			}
 			if tc.name == "UDP" && (!strings.Contains(result.Stdout, "UDP_SCAN_TARGET="+target) || !strings.Contains(result.Stdout, "UDP_PROBES=65535") || !strings.Contains(result.Stdout, "UDP_SENT=65535")) {
 				t.Fatalf("full UDP sweep did not send all 65,535 target-scoped probes: %+v", result)
-			}
-			if err := os.MkdirAll(metasploitableRunDir, 0o700); err != nil {
-				t.Fatal(err)
 			}
 			name := "full-tcp-scan.txt"
 			if tc.name == "UDP" {

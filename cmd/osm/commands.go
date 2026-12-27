@@ -183,7 +183,12 @@ func (a *App) runDoctor(ctx context.Context) {
 	}
 
 	// 5. External security binaries
-	bins := []string{"curl", "nmap", "nuclei", "subfinder", "httpx", "python3", "git"}
+	bins := []string{"curl", "python3", "git"}
+	for _, spec := range extTools {
+		bins = append(bins, spec.Name)
+	}
+	slices.Sort(bins)
+	bins = slices.Compact(bins)
 	var found, missing []string
 	for _, b := range bins {
 		if _, err := exec.LookPath(b); err == nil {

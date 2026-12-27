@@ -166,6 +166,14 @@ func (e *Engine) runBatch(ctx context.Context, calls []tools.Call) (outs []strin
 		if !preps[i] {
 			continue
 		}
+		// A kill file may appear while the batch is being prepared. Recheck at
+		// dispatch so an approved-but-not-started call is not launched afterward.
+		if e.auditKilled() || ctx.Err() != nil {
+			killed = true
+			outs[i] = "(not run: stopped)"
+			preps[i] = false
+			continue
+		}
 		wg.Add(1)
 		go func(i int, c tools.Call) {
 			defer wg.Done()

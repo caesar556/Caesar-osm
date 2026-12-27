@@ -23,9 +23,9 @@ import (
 //
 // netScript, in order: a holder makes the namespaces and says its pid; slirp attaches to them; the holder loads the
 // routes and rules, then becomes the jail. The wrapper stops slirp after the holder exits.
-const netScript = `slirp=$1 loopback=$2; shift 2
+const netScript = `slirp=$1 loopback=$2 bwrap=$3; shift 3
 exec 5>&1
-coproc J { exec bwrap --bind / / --dev-bind /dev /dev --unshare-user --uid 0 --gid 0 --unshare-net --cap-add ALL --die-with-parent -- bash -c '
+coproc J { exec "$bwrap" --bind / / --dev-bind /dev /dev --unshare-user --uid 0 --gid 0 --unshare-net --cap-add ALL --die-with-parent -- bash -c '
 	nft=$1 ip=$2 hosts=$3 routes=$4 rules=$5; shift 5
 	echo $$
 	read -r go && [ "$go" = go ] || exit 125
@@ -108,7 +108,11 @@ func (b Box) wildNames(argv []string) []string {
 
 // netCommand wraps the jail's argv (bwrap's, without a network flag) in a namespace that reaches only the scope.
 func (b Box) netCommand(ctx context.Context, jail []string) (string, []string, error) {
-	final := append([]string{"bwrap", "--unshare-user", "--uid", fmt.Sprint(os.Getuid()), "--gid", fmt.Sprint(os.Getgid())}, jail...)
+	bwrap, err := bwrapBinary()
+	if err != nil {
+		return "", nil, err
+	}
+	final := append([]string{bwrap, "--unshare-user", "--uid", fmt.Sprint(os.Getuid()), "--gid", fmt.Sprint(os.Getgid())}, jail...)
 	return b.netCommandFinal(ctx, final)
 }
 
@@ -116,6 +120,10 @@ func (b Box) netCommand(ctx context.Context, jail []string) (string, []string, e
 // initialized scoped network namespace. The caller must provide its own
 // nested user namespace and drop privileges before executing target code.
 func (b Box) netCommandFinal(ctx context.Context, final []string) (string, []string, error) {
+	bwrap, err := bwrapBinary()
+	if err != nil {
+		return "", nil, err
+	}
 	slirp, err := netTool("slirp4netns")
 	if err != nil {
 		return "", nil, err
@@ -186,7 +194,7 @@ func (b Box) netCommandFinal(ctx context.Context, final []string) (string, []str
 	}
 	r.WriteString("reject with icmpx type admin-prohibited\n}\n}")
 	hosts, _ := os.ReadFile("/etc/hosts")
-	argv := append([]string{"-c", netScript, "netjail", slirp, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], nft, ip, string(hosts) + "\n" + names, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], r.String()}, final...)
+	argv := append([]string{"-c", netScript, "netjail", slirp, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], bwrap, nft, ip, string(hosts) + "\n" + names, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], r.String()}, final...)
 	return "bash", argv, nil
 }
 

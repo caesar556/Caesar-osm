@@ -2,6 +2,8 @@ package loop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -28,12 +30,15 @@ type ReviewerConfig struct {
 
 // ReviewDecision is the Reviewer's independent evaluation of a proposed claim.
 type ReviewDecision struct {
-	Concurred bool   `json:"concurred"`
-	Status    string `json:"status"` // "concurred" | "rejected" | "retest" | "unreviewed"
-	Reason    string `json:"reason"`
-	TokensIn  int    `json:"tokens_in,omitempty"`
-	TokensOut int    `json:"tokens_out,omitempty"`
-	LatencyMS int64  `json:"latency_ms,omitempty"`
+	Concurred       bool     `json:"concurred"`
+	Status          string   `json:"status"` // "concurred" | "rejected" | "retest" | "unreviewed"
+	CandidateStatus string   `json:"candidate_status,omitempty"`
+	CorrelationID   string   `json:"correlation_id,omitempty"`
+	EvidenceIDs     []string `json:"evidence_ids,omitempty"`
+	Reason          string   `json:"reason"`
+	TokensIn        int      `json:"tokens_in,omitempty"`
+	TokensOut       int      `json:"tokens_out,omitempty"`
+	LatencyMS       int64    `json:"latency_ms,omitempty"`
 }
 
 type reviewerResponse struct {
@@ -52,12 +57,17 @@ func (e *Engine) ReviewClaim(
 	severity string,
 	confidence float64,
 ) ReviewDecision {
+	correlationID := candidateCorrelationID(claim, "")
+	evidenceIDs := append([]string(nil), execIDs...)
 	if e == nil {
-		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "nil engine"}
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "nil engine", CorrelationID: correlationID, EvidenceIDs: evidenceIDs}
+	}
+	if e.State != nil {
+		correlationID = candidateCorrelationID(claim, e.State.Scope())
 	}
 	cfg := e.Cfg.Reviewer
 	if cfg.Mode == ReviewerModeOff {
-		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "reviewer disabled"}
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "reviewer disabled", CorrelationID: correlationID, EvidenceIDs: evidenceIDs}
 	}
 
 	var prov model.Provider
@@ -65,14 +75,14 @@ func (e *Engine) ReviewClaim(
 		prov = e.Gateway.For(model.RoleReviewer)
 	}
 	if prov == nil {
-		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "no reviewer provider configured"}
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "no reviewer provider configured", CorrelationID: correlationID, EvidenceIDs: evidenceIDs}
 	}
 
 	if cfg.Mode == ReviewerModeThreshold {
 		belowConf := cfg.ConfidenceThreshold > 0 && confidence < cfg.ConfidenceThreshold
 		highSev := isHighSeverity(severity)
 		if !belowConf && !highSev {
-			return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "skipped below reviewer threshold"}
+			return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "skipped below reviewer threshold", CorrelationID: correlationID, EvidenceIDs: evidenceIDs}
 		}
 	}
 
@@ -121,10 +131,13 @@ func (e *Engine) ReviewClaim(
 	}
 	if err != nil {
 		dec := ReviewDecision{
-			Concurred: false,
-			Status:    "retest",
-			Reason:    "reviewer error: " + err.Error(),
-			LatencyMS: latency,
+			Concurred:       false,
+			Status:          "retest",
+			CandidateStatus: "needs_human_review",
+			CorrelationID:   correlationID,
+			EvidenceIDs:     evidenceIDs,
+			Reason:          "reviewer error: " + err.Error(),
+			LatencyMS:       latency,
 		}
 		e.logReviewAudit(claim, dec)
 		return dec
@@ -138,12 +151,15 @@ func (e *Engine) ReviewClaim(
 			reason = "reviewer response truncated at token budget"
 		}
 		dec := ReviewDecision{
-			Concurred: false,
-			Status:    "retest",
-			Reason:    reason,
-			TokensIn:  rep.PromptTokens,
-			TokensOut: rep.GenTokens,
-			LatencyMS: latency,
+			Concurred:       false,
+			Status:          "retest",
+			CandidateStatus: "needs_human_review",
+			CorrelationID:   correlationID,
+			EvidenceIDs:     evidenceIDs,
+			Reason:          reason,
+			TokensIn:        rep.PromptTokens,
+			TokensOut:       rep.GenTokens,
+			LatencyMS:       latency,
 		}
 		e.logReviewAudit(claim, dec)
 		return dec
@@ -152,11 +168,11 @@ func (e *Engine) ReviewClaim(
 	var dec ReviewDecision
 	switch strings.ToLower(strings.TrimSpace(parsed.Decision)) {
 	case "concur":
-		dec = ReviewDecision{Concurred: true, Status: "concurred", Reason: parsed.Reason}
+		dec = ReviewDecision{Concurred: true, Status: "concurred", CandidateStatus: "validated", CorrelationID: correlationID, EvidenceIDs: evidenceIDs, Reason: parsed.Reason}
 	case "reject":
-		dec = ReviewDecision{Concurred: false, Status: "rejected", Reason: parsed.Reason}
+		dec = ReviewDecision{Concurred: false, Status: "rejected", CandidateStatus: "rejected", CorrelationID: correlationID, EvidenceIDs: evidenceIDs, Reason: parsed.Reason}
 	default:
-		dec = ReviewDecision{Concurred: false, Status: "retest", Reason: parsed.Reason}
+		dec = ReviewDecision{Concurred: false, Status: "retest", CandidateStatus: "needs_human_review", CorrelationID: correlationID, EvidenceIDs: evidenceIDs, Reason: parsed.Reason}
 	}
 	dec.TokensIn = rep.PromptTokens
 	dec.TokensOut = rep.GenTokens
@@ -167,14 +183,24 @@ func (e *Engine) ReviewClaim(
 
 func (e *Engine) logReviewAudit(claim string, dec ReviewDecision) {
 	_ = e.auditWrite("reviewer_verdict", map[string]any{
-		"claim":      claim,
-		"concurred":  dec.Concurred,
-		"status":     dec.Status,
-		"reason":     dec.Reason,
-		"tokens_in":  dec.TokensIn,
-		"tokens_out": dec.TokensOut,
-		"latency_ms": dec.LatencyMS,
+		"claim":            claim,
+		"correlation_id":   dec.CorrelationID,
+		"evidence_ids":     dec.EvidenceIDs,
+		"concurred":        dec.Concurred,
+		"status":           dec.Status,
+		"candidate_status": dec.CandidateStatus,
+		"reason":           dec.Reason,
+		"tokens_in":        dec.TokensIn,
+		"tokens_out":       dec.TokensOut,
+		"latency_ms":       dec.LatencyMS,
 	})
+}
+
+// candidateCorrelationID is stable for the same scoped claim and does not
+// persist the claim text in the identifier.
+func candidateCorrelationID(claim, scope string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(scope) + "\x00" + strings.TrimSpace(claim)))
+	return "candidate-" + hex.EncodeToString(sum[:12])
 }
 
 func isHighSeverity(sev string) bool {

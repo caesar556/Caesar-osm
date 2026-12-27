@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+source "$ROOT_DIR/scripts/go-build-env.sh"
+
 info()  { printf '[setup] %s\n' "$*"; }
 warn()  { printf '[setup] WARNING: %s\n' "$*" >&2; }
 fail()  { printf '[setup] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -26,14 +28,14 @@ done
 info "Project structure verified."
 
 # 3. Check optional sandbox/tooling environment
-if command -v bwrap >/dev/null 2>&1; then
-  if bwrap --ro-bind / / --unshare-net true >/dev/null 2>&1; then
-    info "Sandbox: bubblewrap namespace is usable."
-  else
-    warn "bubblewrap is installed but namespace creation is blocked; OSM target tools will fail closed until host sandbox permissions are fixed."
-  fi
+if [ -n "${OSM_BWRAP:-}" ]; then
+  info "Bubblewrap launcher: $OSM_BWRAP (OSM_BWRAP)"
+elif [ -x "/usr/local/libexec/osm-bwrap/bwrap" ]; then
+  info "Bubblewrap launcher: /usr/local/libexec/osm-bwrap/bwrap (OSM AppArmor profile)"
+elif command -v bwrap >/dev/null 2>&1; then
+  info "Bubblewrap launcher: $(command -v bwrap)"
 else
-  warn "bubblewrap (bwrap) not found; OSM sandboxed tools will remain unavailable. No host fallback is enabled."
+  fail "bubblewrap not found; install it or set OSM_BWRAP to the OSM-specific launcher."
 fi
 
 missing_net=()
@@ -46,6 +48,13 @@ if [ "${#missing_net[@]}" -gt 0 ]; then
   warn "network jail dependencies missing: ${missing_net[*]}. Install slirp4netns, nftables, and iproute2 with your package manager, then rerun ./setup.sh. Network-capable tools fail closed until these are available."
 else
   info "Network jail: slirp4netns, nftables, and iproute2 are installed."
+fi
+
+info "Checking the complete scoped network jail (namespace, slirp4netns, and nftables)..."
+if net_check="$(go run ./cmd/osm -check-network-sandbox 2>&1)"; then
+  info "$net_check"
+else
+  fail "Scoped network jail is unavailable: $net_check. Fix the reported dependency or OSM-specific Bubblewrap/AppArmor permission, then rerun ./setup.sh. No host-network fallback is available."
 fi
 
 if [ -n "${OSM_API_KEY:-}" ]; then

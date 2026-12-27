@@ -71,13 +71,16 @@ func (a *App) showAllTools() {
 	t := a.tools
 	a.mu.Unlock()
 
+	osEngineErr := ""
 	if t == nil {
 		cwd, _ := os.Getwd()
 		t = &tools.Tools{
 			Box:   tools.Box{Dir: cwd, Net: true},
 			Extra: &tools.Extra{Look: true, MCP: a.cfg.MCP},
 		}
-		_, _ = t.EnableOSEngine()
+		if _, err := t.EnableOSEngine(); err != nil {
+			osEngineErr = err.Error()
+		}
 		t.RegisterExploitation(tools.ExploitationToolConfig{})
 	}
 
@@ -89,18 +92,36 @@ func (a *App) showAllTools() {
 			Description string `json:"description"`
 		} `json:"function"`
 	}
-	if err := json.Unmarshal(raw, &defs); err == nil {
-		rows := make([][]string, 0, len(defs))
-		for _, d := range defs {
-			desc := strings.ReplaceAll(d.Function.Description, "\n", " ")
-			rows = append(rows, []string{d.Function.Name, "active", truncateRunes(desc, 68)})
-		}
-		// Add loadable groups from tools.Groups()
-		for _, g := range tools.Groups() {
-			rows = append(rows, []string{"load:" + g[0], "loadable", truncateRunes(g[1], 68)})
-		}
-		a.ui.RenderTable([]string{"Agent Tool / Group", "Status", "Capabilities"}, rows)
+	if err := json.Unmarshal(raw, &defs); err != nil {
+		a.ui.Err("Failed to inspect tool schema: " + err.Error())
+		return
 	}
+
+	// Keep unavailable OS tools visible so /tools distinguishes a broken local
+	// sandbox from a tool that does not exist in this build.
+	registered := make(map[string]bool, len(defs))
+	for _, d := range defs {
+		registered[d.Function.Name] = true
+	}
+	var unavailableRows [][]string
+	for _, name := range []string{"os_exec", "os_script", "os_proc", "os_env"} {
+		if !registered[name] {
+			detail := osEngineErr
+			if detail == "" {
+				detail = "engine unavailable; run /doctor for the sandbox failure"
+			}
+			unavailableRows = append(unavailableRows, []string{name, "unavailable", truncateRunes(detail, 68)})
+		}
+	}
+	rows := make([][]string, 0, len(defs)+len(unavailableRows)+len(tools.Groups()))
+	for _, d := range defs {
+		rows = append(rows, []string{d.Function.Name, "active", truncateRunes(strings.ReplaceAll(d.Function.Description, "\n", " "), 68)})
+	}
+	rows = append(rows, unavailableRows...)
+	for _, g := range tools.Groups() {
+		rows = append(rows, []string{"load:" + g[0], "loadable", truncateRunes(g[1], 68)})
+	}
+	a.ui.RenderTable([]string{"Agent Tool / Group", "Status", "Capabilities"}, rows)
 
 	// 2. External pentest binaries
 	binRows := make([][]string, 0, len(extTools))

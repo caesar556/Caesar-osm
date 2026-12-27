@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"os"
 	"time"
+
+	"caesar-osm/modules/secrets"
 )
 
 type Log struct {
@@ -27,7 +29,7 @@ func Open(path, kill string) (*Log, error) {
 func (l *Log) Write(kind string, fields map[string]any) error {
 	e := map[string]any{"time": time.Now().UTC().Format(time.RFC3339Nano), "kind": kind}
 	for k, v := range fields {
-		e[k] = v
+		e[k] = redact(v)
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
@@ -37,6 +39,33 @@ func (l *Log) Write(kind string, fields map[string]any) error {
 		return err
 	}
 	return l.f.Sync()
+}
+
+func redact(value any) any {
+	switch v := value.(type) {
+	case string:
+		return secrets.Text(v)
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = redact(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = redact(item)
+		}
+		return out
+	case []string:
+		out := make([]string, len(v))
+		for i, item := range v {
+			out[i] = secrets.Text(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func (l *Log) Killed() bool {
