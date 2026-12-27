@@ -1,0 +1,436 @@
+package loop
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+
+	"caesar-osm/modules/attackgraph"
+	"caesar-osm/modules/audit"
+	"caesar-osm/modules/blackboard"
+	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/evidence"
+	"caesar-osm/modules/hooks"
+	"caesar-osm/modules/intel"
+	"caesar-osm/modules/model"
+	"caesar-osm/modules/tools"
+	"caesar-osm/modules/webresearch"
+)
+
+func Text(w io.Writer) func(Event) {
+	return func(ev Event) {
+		var s string
+		switch ev.Kind {
+		case "step":
+			s = fmt.Sprintf("[step %d] %d+%d tokens", ev.Step, ev.Prompt, ev.Gen)
+		case "tool":
+			s = fmt.Sprintf("[%s] %s\n  -> %.300s", ev.Tool, ev.Args, ev.Out)
+		case "answer":
+			s = "[answer] " + ev.Text
+		case "verdict":
+			if v := ev.Verdict; v.OK {
+				s = fmt.Sprintf("[gate] accepted %s (proof %s)", v.Claim, v.ExecID)
+			} else {
+				s = fmt.Sprintf("[gate] rejected %s: %s", v.Claim, v.Reason)
+			}
+		default:
+			s = ev.Text
+		}
+		fmt.Fprintln(w, Clean(s))
+	}
+}
+
+type Config struct {
+	Named       bool                              // the task names the flag format, so the model's wrapper is kept
+	MaxSteps    int                               // model turns with tool calls per attempt (push-backs and refused repeats don't count)
+	Attempts    int                               // fresh attempts when one ends without an accepted flag
+	Ctx         int                               // the model server's context window, in tokens
+	Effort      string                            // off|low|medium|high|xhigh; "" = high
+	Reply       int                               // tokens allowed per reply; 0 = 2048, what the 1.7B was trained with
+	Log         func(Event)                       // progress for people; nil = quiet
+	Live        func(c tools.Call) io.WriteCloser // a jailed command's output while it runs (closed when it ends); nil = none
+	Delegate    bool                              // offer the delegate tool: a helper with its own context runs a sub-task (the chat)
+	Agents      []tools.Agent                     // the kinds of helper delegate offers
+	Models      map[string]HelperModel            // by the name a kind gives
+	AtOnce      int                               // helpers working at the same time; 0 = 4
+	Inbox       func() []string                   // what the user typed since the last step, for the model to see now; nil = none
+	Helper      bool                              // a helper: told when its limits are near, so that it reports in time
+	NoFlagCheck bool                              // not a flag job (a chat message about something else): no push-back, only found flags reported
+	AttackPath  AttackPathConfig                  // attack-path planner settings (decision guidance; analysis-only)
+	Reviewer    ReviewerConfig                    // independent reviewer-role configuration (ADR-6)
+}
+
+// Event is one piece of progress. Kind: step (a model reply: Step, Prompt, Gen tokens, TPS), tool (Tool, Args as the model
+// sent them, Out as the model saw it), answer (Text), user (Text: what the user added), verdict (Verdict), note (Text, prefixed "[agent] ", ...).
+// Args, Out and Text are untrusted: clean them (Clean) before printing.
+type Event struct {
+	Kind              string
+	Step, Prompt, Gen int
+	TPS               float64
+	Tool, Args, Out   string
+	Result            tools.Result // tool: how the call went (Ran, Exit, Took)
+	Text              string
+	Verdict           evidence.Verdict
+	Sub               int // the helper it comes from, 0 = the main agent
+}
+
+type Engine struct {
+	Answer         string // the last attempt's final reply
+	Model          *model.Client
+	Gateway        model.Gateway       // role-based LLM provider gateway (planner/executor/reviewer)
+	Usage          *model.UsageTracker // per-role token & call tracking
+	Tools          *tools.Tools
+	State          *blackboard.State
+	Audit          *audit.Log
+	Sup            Supervisor
+	Hooks          hooks.Hooks // the user's scripts around each call
+	Planner        RuntimePlanner
+	CoverageMatrix *coverage.Matrix   // 2.0 coverage matrix
+	Graph          *attackgraph.Graph // 2.0 queryable asset & exploration graph
+	ContextBuilder ContextBuilder     // 2.0 priority-ordered context builder
+	Intel          *intel.Manager     // persistent memory, domain workspaces & local learning
+	Domain         string             // active engagement domain for Intel reporting
+	Cfg            Config
+
+	supMu  sync.Mutex
+	crewMu sync.Mutex // protects crew and helper fields
+	crew   []*helper  // the conversation's helpers, id = index+1; only the turn's goroutine adds
+	slots  chan struct{}
+	logMu  sync.Mutex // helpers report progress too: one event at a time
+}
+
+// overflowRE: a server saying the prompt didn't fit (llama-server "context size", OpenAI "context length" /
+// context_length_exceeded, Anthropic "prompt is too long"), not a timeout's "context deadline exceeded".
+var overflowRE = regexp.MustCompile(`(?i)HTTP 413|request too large|context[ _](size|length|window|limit)|too long|too many tokens`)
+
+const (
+	replyRoom    = 2048  // tokens kept free for the reply (= max new tokens)
+	summaryChars = 4000  // state summary size when it replaces old history
+	clearAt      = 32000 // tokens: past this (or half the window) old tool output is cleared
+	keepOutputs  = 4     // newest tool outputs always kept whole
+	huntSteps    = 10    // left when a hunt hears what is open, if it hasn't wanted to end before
+	huntCalls    = 5     // requests with test accounts that make a turn a hunt
+	clearHead    = 200   // chars a cleared output keeps from its start
+)
+
+func (e *Engine) sup() Supervisor {
+	e.supMu.Lock()
+	defer e.supMu.Unlock()
+	if e.Sup == nil {
+		e.Sup = &DefaultSupervisor{}
+	}
+	if ds, ok := e.Sup.(*DefaultSupervisor); ok {
+		if ds.Memory == nil && e.Intel != nil {
+			ds.Memory = e.Intel.Memory()
+		}
+		if ds.Domain == "" {
+			ds.Domain = e.intelDomain()
+		}
+	}
+	return e.Sup
+}
+
+func (e *Engine) auditWrite(kind string, fields map[string]any) error {
+	if e.Audit == nil {
+		return nil
+	}
+	return e.Audit.Write(kind, fields)
+}
+
+func (e *Engine) auditKilled() bool {
+	return e.Audit != nil && e.Audit.Killed()
+}
+
+func (e *Engine) auditWatch(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.Audit == nil {
+		return ctx, func() {}
+	}
+	return e.Audit.Watch(ctx)
+}
+
+func (e *Engine) emit(ev Event) {
+	if e.Cfg.Log != nil {
+		e.logMu.Lock()
+		defer e.logMu.Unlock()
+		e.Cfg.Log(ev)
+	}
+}
+
+func (e *Engine) note(format string, a ...any) {
+	e.emit(Event{Kind: "note", Text: fmt.Sprintf(format, a...)})
+}
+
+func (e *Engine) reply() int { return cmp.Or(e.Cfg.Reply, replyRoom) }
+
+func (e *Engine) params() model.Params {
+	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: e.reply(), Effort: e.Cfg.Effort}
+	if eff, _ := model.NormalizeEffort(p.Effort); eff != "" && eff != "off" {
+		p.Temperature, p.TopP = 0.6, 0.95
+	}
+	return p
+}
+
+// AttackPathSnapshot returns the current planner snapshot from the runtime.
+// On planner error it returns an empty disabled/error snapshot and false; callers
+// must not treat this as a reusable cached graph.
+func (e *Engine) AttackPathSnapshot() (AttackPathSnapshot, bool) {
+	if e == nil || e.Planner == nil {
+		return AttackPathSnapshot{}, false
+	}
+	res, err := e.Planner.PlannerSnapshot(context.Background(), e.Cfg.AttackPath.Normalize())
+	if err != nil {
+		e.note("[planner] %v", err)
+		return AttackPathSnapshot{Enabled: e.Cfg.AttackPath.Normalize().Enabled}, false
+	}
+	return res.Snapshot, len(res.Snapshot.Results) > 0
+}
+
+// LastAttackPathSnapshot returns the last planner snapshot observed by the engine.
+func (e *Engine) LastAttackPathSnapshot() (AttackPathSnapshot, bool) {
+	if e == nil || e.Planner == nil {
+		return AttackPathSnapshot{}, false
+	}
+	res, err := e.Planner.PlannerSnapshot(context.Background(), e.Cfg.AttackPath.Normalize())
+	if err != nil {
+		return AttackPathSnapshot{}, false
+	}
+	return res.Snapshot, len(res.Snapshot.Results) > 0
+}
+
+func (e *Engine) webResearchContext() string {
+	if e == nil || e.Tools == nil || e.Tools.Extra == nil || strings.TrimSpace(e.Tools.Extra.RunDir) == "" {
+		return ""
+	}
+	store := webresearch.NewStore(e.Tools.Extra.RunDir)
+	corrs, err := store.LoadCorrelations()
+	if err != nil || len(corrs) == 0 {
+		return ""
+	}
+	findings := []webresearch.Finding{}
+	b, err := store.ReadArtifact(store.Dir + "/findings.jsonl")
+	if err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var f webresearch.Finding
+			if json.Unmarshal([]byte(line), &f) == nil {
+				findings = append(findings, f)
+			}
+		}
+	}
+	return webresearch.SummarizeForPrompt(corrs, findings, 5)
+}
+
+// reconResearchContext builds a research prompt from recon-discovered assets
+// that have technology information but haven't been researched yet.
+func (e *Engine) reconResearchContext() string {
+	if e.Tools == nil || e.Tools.Extra == nil || e.Tools.Extra.Recon == nil {
+		return ""
+	}
+	assets := e.Tools.Extra.Recon.ResearchAssets()
+	if len(assets) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Recon research] These assets were discovered during recon and may need technology research:\n")
+	for _, a := range assets {
+		b.WriteString("  - " + a + "\n")
+	}
+	b.WriteString("Research the technologies running on these assets and their known vulnerabilities before testing.\n")
+	return b.String()
+}
+
+// attackPathContext builds a deterministic attack-path summary from current blackboard state.
+// It is analysis-only: no tool execution, no scope bypass, no evidence invention.
+func (e *Engine) attackPathContext() string {
+	snap, ok := e.AttackPathSnapshot()
+	if !ok || !snap.Enabled || len(snap.Results) == 0 {
+		return ""
+	}
+	results := snap.Results
+	if len(results) > 3 {
+		results = results[:3]
+	}
+	var b strings.Builder
+	b.WriteString("[Attack-path analysis (engine-generated, evidence-proven)]\n")
+	fmt.Fprintf(&b, "Graph: %d nodes, %d edges. Discovered paths: %d (showing top %d).\n", snap.GraphNodes, snap.GraphEdges, snap.Discovered, len(results))
+	b.WriteString("Guidance only: use this to prioritize next actions. Do not treat inferred evidence as confirmed. Do not bypass scope/evidence/safety checks.\n")
+	for i := range results {
+		r := results[i]
+		fmt.Fprintf(&b, "\nPath %d: %s\n", i+1, r.Summary)
+		fmt.Fprintf(&b, "Recommendation: %s (score %.2f, valid=%v)\n", r.Reviewer.Recommendation, r.Score, r.Valid)
+		if len(r.LLMContext.PathNodes) > 0 {
+			fmt.Fprintf(&b, "Nodes: %s\n", strings.Join(r.LLMContext.PathNodes, " -> "))
+		}
+		if len(r.LLMContext.OpenPrerequisites) > 0 {
+			fmt.Fprintf(&b, "Open prerequisites: %s\n", strings.Join(r.LLMContext.OpenPrerequisites, "; "))
+		}
+	}
+	b.WriteString("\nWARNING: Do not invent graph edges, evidence, or tool output. The evidence gate is authoritative.\n")
+	return b.String()
+}
+
+// Run works the task until a flag passes the gate, the attempts run out, a cap or the kill switch stops it, or
+// ctx is cancelled. Status: solved | unsolved | killed | error. The state is saved after every step.
+func (e *Engine) Run(ctx context.Context) (string, error) {
+	st := e.State
+	stSnap := st.Snapshot()
+	_ = e.auditWrite("start", map[string]any{"task": stSnap.Task, "scope": stSnap.Scope, "assets": stSnap.Assets, "attempt": stSnap.Attempt})
+	resumed := len(stSnap.Execs) > 0
+	for {
+		answer, stop, err := e.attempt(ctx, resumed)
+		resumed = false
+		if err != nil {
+			_, _ = e.finish("error", err.Error())
+			return "error", err
+		}
+		e.Answer = answer
+		proven := slices.ContainsFunc(st.Findings(), func(v evidence.Verdict) bool { return v.OK })
+		if stop == "killed" {
+			return e.finish("killed", "kill switch or interrupt")
+		}
+		if e.Gate(answer, st.Task()) || (proven && e.Cfg.NoFlagCheck) {
+			return e.finish("solved", "")
+		}
+		if stop != "" || st.Attempt() >= e.Cfg.Attempts {
+			return e.finish("unsolved", stop)
+		}
+		st.SetAttempt(st.Attempt() + 1)
+		e.sup().NewAttempt()
+		e.note("[agent] no accepted flag: fresh attempt %d/%d", st.Attempt(), e.Cfg.Attempts)
+	}
+}
+
+func (e *Engine) intelDomain() string {
+	if e == nil || e.Intel == nil {
+		return ""
+	}
+	if d := strings.TrimSpace(e.Domain); d != "" {
+		return d
+	}
+	if e.State != nil {
+		if assets := e.State.Assets(); len(assets) > 0 && strings.TrimSpace(assets[0]) != "" {
+			return strings.TrimSpace(assets[0])
+		}
+		if sc := strings.TrimSpace(e.State.Scope()); sc != "" {
+			return strings.Split(sc, ",")[0]
+		}
+	}
+	return ""
+}
+
+func (e *Engine) finish(status, reason string) (string, error) {
+	e.State.SetStatus(status)
+	if dom := e.intelDomain(); dom != "" {
+		_ = e.Intel.ExtractLessons(dom)
+	}
+	_ = e.auditWrite("end", map[string]any{"status": status, "reason": reason})
+	e.note("[agent] %s %s", status, reason)
+	return status, e.State.Save()
+}
+
+// flagName: HTB{...}, picoCTF{...}, flag{...}: what counts as a flag where nobody spoke of one.
+var flagName = regexp.MustCompile(`^([A-Z0-9_]+|(?i:\w*(flag|ctf)\w*))\{`)
+
+// technicalClaimRE extracts verifiable technical claims from the model's answer.
+var technicalClaimRE = regexp.MustCompile(`(?i)\b(port\s+\d+|CVE-\d{4}-\d{4,}|sql\s+injection|xss|command\s+injection|rce|auth\s+bypass|xxe|path\s+traversal|etc/passwd|/etc/shadow|remote\s+code\s+execution)\b`)
+
+// extractTechnicalClaims finds non-flag technical assertions in the answer that can be
+// verified against logged tool output.
+func extractTechnicalClaims(answer, exclude string) []string {
+	var claims []string
+	seen := map[string]bool{}
+	for _, m := range technicalClaimRE.FindAllString(answer, -1) {
+		claim := strings.ToLower(strings.TrimSpace(m))
+		if seen[claim] {
+			continue
+		}
+		seen[claim] = true
+		if exclude != "" && strings.Contains(strings.ToLower(exclude), claim) {
+			continue
+		}
+		claims = append(claims, claim)
+	}
+	return claims
+}
+
+// Gate checks every flag in answer against the logged tool outputs (exclude: text the user gave, whose example
+// flags are not finds), records every verdict, accepted or not (with NoFlagCheck only accepted ones), and reports
+// whether one passed. Non-flag technical claims are also verified via VerifyClaims.
+func (e *Engine) Gate(answer, exclude string) bool {
+	ok := false
+	for _, v := range evidence.VerifyFlags(answer, exclude, e.State.Obs(), e.Cfg.Named) {
+		if e.Cfg.NoFlagCheck && !flagName.MatchString(v.Claim) {
+			continue
+		}
+		if v.OK || !e.Cfg.NoFlagCheck {
+			v = e.record(v)
+		}
+		ok = ok || v.OK
+	}
+	seenInCI := func(text, claim string) bool {
+		return evidence.SeenIn(strings.ToLower(text), strings.ToLower(claim))
+	}
+	for _, v := range evidence.VerifyClaims(extractTechnicalClaims(answer, exclude), e.State.Obs(), seenInCI) {
+		e.record(v)
+	}
+	return ok
+}
+
+func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
+	if e == nil || e.State == nil {
+		return v
+	}
+	if v.OK && v.ExecID != "" && v.Source != "evidence_gate+reviewer" {
+		decision := e.ReviewClaim(context.Background(), v.Claim, []string{v.ExecID}, "", v.Confidence)
+		switch decision.Status {
+		case "concurred":
+			v.Source = "evidence_gate+reviewer"
+			v.Status = "reviewer_concurred"
+		case "unreviewed":
+			// A missing reviewer provider leaves evidence verification authoritative.
+		default:
+			v.OK = false
+			v.Status = "reviewer_" + decision.Status
+			v.Reason = "reviewer " + decision.Status + ": " + decision.Reason
+		}
+	}
+	e.State.Find(v)
+	if dom := e.intelDomain(); dom != "" {
+		if ws, err := e.Intel.Domain(dom, e.State.Scope()); err == nil {
+			if v.OK && v.ExecID != "" {
+				_ = ws.AddConfirmedFinding(intel.ConfirmedFinding{
+					VulnerabilityType: v.Claim,
+					AffectedTarget:    dom,
+					Description:       fmt.Sprintf("Verified claim %q via execution %s", v.Claim, v.ExecID),
+					ReproductionSteps: []string{fmt.Sprintf("Review execution %s in tool-outputs/", v.ExecID)},
+					EvidenceRefs:      []intel.EvidenceRef{{ExecID: v.ExecID, Summary: v.Claim}},
+					Impact:            "Confirmed security finding",
+					Confidence:        "high",
+					ValidationStatus:  "confirmed",
+				})
+			} else if !v.OK {
+				_ = ws.AddHypothesis(intel.Hypothesis{
+					Target:    dom,
+					Statement: v.Claim,
+					Status:    "rejected",
+					Reason:    v.Reason,
+				})
+			}
+		}
+	}
+	_ = e.auditWrite("verdict", map[string]any{"claim": v.Claim, "given": v.Given, "ok": v.OK, "exec_id": v.ExecID, "reason": v.Reason})
+	e.emit(Event{Kind: "verdict", Verdict: v})
+	e.SyncGraph()
+	return v
+}
+
+// attempt runs one episode. answer: the final reply ("" if none). stop: "killed", a cap reason, or "".

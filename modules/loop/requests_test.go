@@ -1,0 +1,132 @@
+package loop
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"caesar-osm/modules/blackboard"
+	"caesar-osm/modules/tools"
+)
+
+func asked(who, path, status, body string) blackboard.Exec {
+	return blackboard.Exec{Tool: "request_as", Ran: true, Input: "GET http://t.test:80" + path + " as " + who, Out: "HTTP/1.1 " + status + " X\n\n" + body}
+}
+
+func TestWhatAHuntLeftOpen(t *testing.T) {
+	execs := []blackboard.Exec{
+		{Tool: "http_request", Ran: true, Input: "curl -s -i -m 20 -X GET http://t.test:80/main.js",
+			Out: `HTTP/1.1 200 OK` + "\n\n" + `a="api/orders/",b="api/report?report_id=",c="api/v2/invoices/<id>/pdf",d="api/auth/login",e="text/html",f="/api/app.js",g="http://cdn.test/api/x",h="api/v2/invoi`},
+		{Tool: "load", Ran: true, Out: "try /api/from/playbook"},
+		asked("alice", "/shop/api/orders/7", "200", "a"), asked("bob", "/shop/api/orders/7", "403", ""),
+		asked("alice", "/shop/api/report?report_id=1", "200", "someone's"), asked("bob", "/shop/api/report?report_id=2", "200", "someone's"),
+		asked("alice", "/api/me", "200", "self"),
+		asked("alice", "/api/cars/9", "200", "x\n\n[osm] checked:\nPROVEN: IDOR: alice can read bob's private data at GET http://t.test:80/api/cars/9"),
+		asked("alice", "/api/keys/9", "200", "x"), asked("anonymous", "/api/keys/9", "401", ""),
+		asked("alice", "/api/none/1", "404", ""),
+		{Tool: "request_as", Ran: true, Input: "GET http://t.test:80/api/notes/{1-2} as all", Out: "http://t.test:80/api/notes/1  alice 200, bob 403, anonymous 401; alice sees alice's private data\nhttp://t.test:80/api/notes/2  alice 404, bob 404, anonymous 401"},
+		{Tool: "request_as", Ran: true, Input: "GET http://t.test:80/api/pets/{1-1} as all", Out: "http://t.test:80/api/pets/1  alice 200, bob 200, anonymous 401"},
+		{Tool: "request_as", Ran: true, Input: "GET http://t.test:80/api/own/{1-9} as all", Out: "http://t.test:80/api/own/{1-9}  alice 200, bob 200, anonymous 401; " + tools.SameForAll + "; alice sees alice's private data"},
+		{Tool: "prove_access", Ran: true, Input: "GET http://t.test:80/api/bills/5 as alice, bob, anonymous", Out: "NOT PROVEN: alice is refused (HTTP 403): the check works here"},
+		{Tool: "request_as", Ran: false, Input: "GET http://t.test:80/api/blocked/5 as alice"},
+	}
+	execs = append(execs, asked("alice", "/api/report2", "400", ""), asked("alice", "/api/report3", "500", ""), asked("alice", "/api/report3?rid=1", "200", ""))
+	unsure, unseen, broken, acts := untested(execs)
+	if !slices.Equal(acts, []string{"/api/auth/login"}) {
+		t.Errorf("acts: %q", acts)
+	}
+	if !slices.Equal(broken, []string{"GET http://t.test:80/api/report2"}) {
+		t.Errorf("broken: %q", broken)
+	}
+	if want := []string{"GET http://t.test:80/shop/api/report?report_id={id}  (tried id 1, 2)", "GET http://t.test:80/api/keys/{id}  (tried id 9)", "GET http://t.test:80/api/pets/{id}  (tried id 1)", "GET http://t.test:80/api/report3?rid={id}  (tried id 1)"}; !slices.Equal(unsure, want) {
+		t.Errorf("unsure: %q", unsure)
+	}
+	if want := []string{"/api/v2/invoices/{id}/pdf"}; !slices.Equal(unseen, want) {
+		t.Errorf("unseen: %q", unseen)
+	}
+	rec := record(execs)
+	for _, want := range []string{"orders/{id}  id 7  -> alice 200, bob 403  (settled)", "cars/{id}  id 9  -> alice 200  (settled)", "report_id={id}  id 1, 2"} {
+		if !strings.Contains(rec, want) {
+			t.Errorf("no %q in\n%s", want, rec)
+		}
+	}
+	if record(nil) != "" || reminder(nil) != "" {
+		t.Error("nothing requested, nothing to say")
+	}
+}
+
+func TestHuntIsRemindedOnce(t *testing.T) {
+	if err := tools.NetJailWorks(); err != nil {
+		t.Skipf("scoped network jail unavailable: %v", err)
+	}
+	for _, n := range []int{huntCalls, 2} {
+		r := newRig(t)
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, "someone's") }))
+		defer site.Close()
+		r.eng.Tools.Box.Net = true
+		r.eng.Tools.Extra = &tools.Extra{Accounts: map[string]tools.Account{"alice": {Headers: map[string]string{"Cookie": "sid=alice-1"}}}}
+		var calls []string
+		for i := 0; i < n; i++ {
+			calls = append(calls, fmt.Sprintf(`{"account":"alice","method":"GET","url":"%s/api/orders/%d"}`, site.URL, i))
+		}
+		reminders := 0
+		r.say(t, func(ctx context.Context, chat string) string {
+			switch {
+			case !strings.Contains(chat, "someone's"):
+				return strings.ReplaceAll(delegateCalls(calls...), `"delegate"`, `"request_as"`)
+			case strings.Contains(chat, "Before you finish"):
+				reminders = strings.Count(chat, "Before you finish")
+				return answer("second")
+			}
+			return answer("first")
+		})
+		ans, err := r.turn(context.Background())
+		if want := map[bool]string{true: "second", false: "first"}[n >= huntCalls]; ans != want || err != nil || reminders > 1 {
+			t.Fatalf("%d requests: %q, %v, reminded %d times\n%s", n, ans, err, reminders, r.log.String())
+		}
+	}
+}
+
+func TestReminderNamesUntriedStaffLists(t *testing.T) {
+	x := func(in, out string) blackboard.Exec {
+		return blackboard.Exec{Tool: "request_as", Input: in, Out: out, Ran: true}
+	}
+	execs := []blackboard.Exec{x("GET http://h/shop/api/v2/items as all", "http://h/shop/api/v2/items  alice 200, bob 200"),
+		x("GET http://h/gone/api/items as all", "http://h/gone/api/items  alice 404, bob 404")}
+	if got := unguessed(execs); len(got) != 1 || got[0] != "http://h/shop/api/{common}" || !strings.Contains(reminder(execs), got[0]) {
+		t.Fatalf("%q", got)
+	}
+	if got := unguessed(append(execs, x("GET http://h/shop/api/{common} as all", ""))); len(got) != 0 {
+		t.Fatalf("tried already: %q", got)
+	}
+}
+
+func TestCoverageTellsTheUserWhatIsLeft(t *testing.T) {
+	e := &Engine{State: &blackboard.State{}, Tools: &tools.Tools{}}
+	e.State.AddExec("http_request", "curl -s -i -m 20 -X GET http://t.test/main.js", "HTTP/1.1 200 OK\n\n"+`"/api/orders/","/api/secret/list","/api/user/delete"`, true, "")
+	if got := e.Coverage(0); got != "" {
+		t.Errorf("no hunt, yet: %s", got)
+	}
+	for i := range huntCalls {
+		e.State.AddExec("request_as", fmt.Sprintf("GET http://t.test/api/orders/%d as alice", i+1), "HTTP/1.1 200 OK\n\nx", true, "")
+	}
+	got := e.Coverage(0)
+	for _, want := range []string{"2 addresses requested. On 0", "/api/orders/{id}", "/api/secret/list", "change something:\n    /api/user/delete"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in\n%s", want, got)
+		}
+	}
+}
+
+func TestCrawledAddressesCount(t *testing.T) {
+	log := []blackboard.Exec{{Tool: "crawl", Ran: true, Input: "GET http://a.test/ as bob, and the pages it links to, in a browser",
+		Out: "2 pages opened, 0 more linked. Addresses the app asked for:\nhttp://a.test/  bob 200\nhttp://a.test/api/orders/42  bob 200\n\nAPI addresses in the scripts it loaded:\n/api/hidden/list\n"}}
+	unsure, unseen, _, _ := untested(log)
+	if len(unsure) != 1 || !strings.Contains(unsure[0], "/api/orders/{id}") || len(unseen) != 1 || unseen[0] != "/api/hidden/list" {
+		t.Errorf("unsure %q, unseen %q", unsure, unseen)
+	}
+}

@@ -1,0 +1,348 @@
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	"caesar-osm/modules/blackboard"
+	"caesar-osm/modules/evidence"
+	"caesar-osm/modules/model"
+	"caesar-osm/modules/tools"
+)
+
+func (e *Engine) attempt(ctx context.Context, resumed bool) (answer, stop string, err error) {
+	task := e.State.Task()
+	if resumed {
+		task += "\n\n" + e.State.Summary(summaryChars)
+	}
+	if dom := e.intelDomain(); dom != "" {
+		if _, intelCtx, ierr := e.Intel.StartEngagement(dom, e.State.Scope(), e.State.Assets()); ierr == nil && intelCtx != "" {
+			task += "\n\n" + intelCtx
+		}
+	}
+	if ap := e.attackPathContext(); ap != "" {
+		task += "\n\n" + ap
+	}
+	if wr := e.webResearchContext(); wr != "" {
+		task += "\n\n" + wr
+	}
+	if rc := e.reconResearchContext(); rc != "" {
+		task += "\n\n" + rc
+	}
+	_, answer, stop, err = e.Turn(ctx, []model.Msg{{Role: "user", Content: task}})
+	return answer, stop, err
+}
+
+// Turn runs model steps on msgs until the model answers without tool calls, the step limit, a cap, the kill switch
+// or ctx stops it. out is msgs with this turn appended (every tool call answered, so the conversation can go on);
+// answer is the final reply ("" if none); stop is "killed", a cap reason, or "".
+func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, answer, stop string, err error) {
+	ctx, stopWatch := e.auditWatch(ctx)
+	defer stopWatch()
+	if wr := e.webResearchContext(); wr != "" && len(msgs) > 0 {
+		last := msgs[len(msgs)-1]
+		if last.Role == "user" && !strings.Contains(last.Content, "[Web research context") {
+			msgs = append([]model.Msg{}, msgs...)
+			msgs[len(msgs)-1].Content = last.Content + "\n\n" + wr
+		}
+	}
+	st := e.State
+	sup := e.sup()
+	p := e.params()
+	checks, lastTotal, since := 0, 0, 0
+	look := e.Tools != nil && e.Tools.Extra != nil && e.Tools.Extra.Look
+	final := false
+	e.crewMu.Lock()
+	first := len(e.crew)
+	e.crewMu.Unlock()
+	woken := 0
+	defer func() { e.stopHelpers(first) }()
+	from, told := len(st.Log()), false
+	report := func() bool { return look || !e.Cfg.Helper && investigated(st.Log()[from:]) >= reconCalls }
+	last := func() {
+		final, told = true, true
+		sup.Close()
+		msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] The steps are used up and there are no more tools. Write your report now, from what you have seen: each lead with its address and what the answer showed, or that there is none." + e.reconEnd()})
+	}
+	for step := 0; ; step++ {
+		if step >= e.Cfg.MaxSteps+checks+sup.BlockedCount()+woken || step >= e.Cfg.MaxSteps+6+woken {
+			if !report() || final {
+				e.note("[agent] step limit (%d) reached", e.Cfg.MaxSteps)
+				return msgs, "", "", nil
+			}
+			last()
+		}
+		if e.auditKilled() || ctx.Err() != nil {
+			return msgs, "", "killed", nil
+		}
+		if r := sup.Stop(); r != "" {
+			if look || final || !report() {
+				return msgs, "", r, nil
+			}
+			last()
+		}
+		if e.Cfg.Inbox != nil && step > 0 {
+			for _, text := range e.Cfg.Inbox() {
+				st.AddTask(text)
+				_ = e.auditWrite("user", map[string]any{"text": text})
+				e.emit(Event{Kind: "user", Text: text})
+				msgs = append(msgs, model.Msg{Role: "user", Content: text})
+			}
+		}
+		if left := e.Cfg.MaxSteps - step; (e.Cfg.Helper || look) && !told && step > 0 && (left <= nearSteps || sup.CallsLeft() <= nearCalls) {
+			told = true
+			msgs = append(msgs, model.Msg{Role: "user", Content: fmt.Sprintf("[osm] You are near your limits: about %d replies and %d tool calls left. Start nothing new. Check or prove what you already suspect, then write your report.", left, sup.CallsLeft())})
+		}
+		if left := e.Cfg.MaxSteps - step; !e.Cfg.Helper && !look && !told && (left <= huntSteps || sup.CallsLeft() <= reconNear && investigated(st.Log()[from:]) >= reconCalls) && len(e.Tools.Stopped()) == 0 && e.hunted(st.Log()[from:]) {
+			told = true
+			if r := e.openWork(st.Log()[from:]); r != "" {
+				msgs = append(msgs, model.Msg{Role: "user", Content: fmt.Sprintf("About %d replies and %d tool calls are left. ", left, sup.CallsLeft()) + r})
+			}
+		}
+		if r := e.reports(first); r != "" {
+			msgs = append(msgs, model.Msg{Role: "user", Content: r})
+			woken++
+		}
+		if e.Cfg.Ctx > 0 {
+			if est := lastTotal + chars(msgs[since:])/2; est > min(e.Cfg.Ctx/2, clearAt) {
+				need := est
+				if est > e.Cfg.Ctx-e.reply() {
+					need = 1
+				}
+				if c, n := clearOld(msgs, need); n > 0 {
+					lastTotal = max(lastTotal-(chars(msgs[:since])-chars(c[:since]))/4, 0)
+					msgs = c
+					e.note("[agent] context ~%dk tokens: %d old tool outputs cut to their start, now ~%dk", est/1000, n,
+						(lastTotal+chars(msgs[since:])/2)/1000)
+				}
+			}
+			if e.Cfg.Ctx > e.reply() && lastTotal+chars(msgs[since:])/2 > e.Cfg.Ctx-e.reply() {
+				msgs, lastTotal, since = e.compact(msgs, true), 0, 0
+				e.note("[agent] context nearly full: old turns replaced by the state summary")
+			}
+		}
+		schema := e.Schema()
+		if final {
+			schema = nil
+		}
+		msgs = e.withRenderedContext(msgs)
+		rep, err := e.Model.Chat(ctx, msgs, schema, p)
+		if err != nil && ctx.Err() == nil && overflowRE.MatchString(err.Error()) {
+			msgs, lastTotal, since = e.compact(msgs, false), 0, 0
+			rep, err = e.Model.Chat(ctx, msgs, schema, p)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return msgs, "", "killed", nil
+			}
+			return msgs, "", "", err
+		}
+		sup.Spend(rep.GenTokens)
+		m := rep.Msg
+		m.Content, m.Reasoning = cut(m.Content), cut(m.Reasoning)
+		var calls []tools.Call
+		for _, c := range m.ToolCalls {
+			calls = append(calls, tools.Call{Name: c.Function.Name, Args: c.Function.Arguments})
+		}
+		if len(calls) == 0 {
+			calls = tools.TextCalls(m.Content)
+			for i, c := range calls {
+				tc := model.ToolCall{ID: fmt.Sprintf("call_%d_%d", st.Steps()+1, i), Type: "function"}
+				tc.Function.Name, tc.Function.Arguments = c.Name, c.Args
+				m.ToolCalls = append(m.ToolCalls, tc)
+			}
+			if len(calls) > 0 {
+				m.Content = tools.StripCalls(m.Content)
+			}
+		}
+		if final {
+			calls, m.ToolCalls = nil, nil
+		}
+		msgs = append(msgs, model.Msg{Role: "assistant", Content: m.Content, Reasoning: m.Reasoning, ToolCalls: m.ToolCalls})
+		lastTotal, since = rep.PromptTokens+rep.GenTokens, len(msgs)
+		st.Step()
+		e.emit(Event{Kind: "step", Step: st.Steps(), Prompt: rep.PromptTokens, Gen: rep.GenTokens, TPS: rep.TPS})
+		if rep.Cut {
+			e.note("[agent] reply cut at the %d-token reply limit", e.reply())
+		}
+		if len(calls) == 0 && rep.Cut {
+			if checks < 2 {
+				checks++
+				msgs = append(msgs, model.Msg{Role: "user", Content: "Your last reply was cut at the length limit. Give a complete, shorter answer; do not repeat the truncated text."})
+				continue
+			}
+			return msgs, "", "reply-truncated", nil
+		}
+		if len(calls) == 0 {
+			var bad []evidence.Verdict
+			for _, v := range evidence.VerifyFlags(m.Content, "", st.Obs(), e.Cfg.Named) {
+				if !v.OK && !e.Cfg.NoFlagCheck && !strings.Contains(st.Task(), v.Claim) {
+					bad = append(bad, v)
+				}
+			}
+			if len(bad) > 0 && len(st.Obs()) > 0 && checks < 2 {
+				checks++
+				var claims []string
+				for _, v := range bad {
+					e.record(v)
+					claims = append(claims, v.Claim)
+				}
+				msg := fmt.Sprintf("Check: %s %s. Don't guess a flag: keep investigating with the tools, or say "+
+					"you haven't found it yet.", strings.Join(claims, ", "), bad[0].Reason)
+				e.note("[verifier] %s", msg)
+				msgs = append(msgs, model.Msg{Role: "user", Content: msg})
+				continue
+			}
+			e.emit(Event{Kind: "answer", Text: m.Content})
+			if hs := e.untold(first); len(hs) > 0 {
+				e.Gate(m.Content, st.Task())
+				e.note("[agent] waiting for %d background agents", len(hs))
+				for _, h := range hs {
+					<-h.done
+				}
+				continue
+			}
+			if log := st.Log(); !e.Cfg.Helper && !told && len(e.Tools.Stopped()) == 0 && e.hunted(log[from:]) {
+				told = true
+				if r := e.openWork(log[from:]); r != "" {
+					e.Gate(m.Content, st.Task())
+					e.note("[agent] not finished: something worth a look is still open")
+					msgs = append(msgs, model.Msg{Role: "user", Content: r})
+					continue
+				}
+			}
+			return msgs, m.Content, "", st.Save()
+		}
+		callID := func(i int) string {
+			if i < len(m.ToolCalls) && m.ToolCalls[i].ID != "" {
+				return m.ToolCalls[i].ID
+			}
+			return fmt.Sprintf("call_%d_%d", st.Steps(), i)
+		}
+		if parallelBatch(e.Tools, calls) {
+			outs, killed := e.runBatch(ctx, calls)
+			for i, out := range outs {
+				msgs = append(msgs, model.Msg{Role: "tool", Content: out, ToolCallID: callID(i)})
+			}
+			if killed {
+				return msgs, "", "killed", st.Save()
+			}
+		} else {
+			for i := 0; i < len(calls); i++ {
+				c := calls[i]
+				if e.auditKilled() || ctx.Err() != nil {
+					for ; i < len(calls); i++ {
+						msgs = append(msgs, model.Msg{Role: "tool", Content: "(not run: stopped)", ToolCallID: callID(i)})
+					}
+					return msgs, "", "killed", st.Save()
+				}
+				if n := slices.IndexFunc(calls[i:], func(c tools.Call) bool { return c.Name != "delegate" }); e.Cfg.Delegate && n != 0 {
+					if n < 0 {
+						n = len(calls) - i
+					}
+					for k, out := range e.delegates(ctx, msgs, calls[i:i+n], first) {
+						msgs = append(msgs, model.Msg{Role: "tool", Content: out, ToolCallID: callID(i + k)})
+					}
+					i += n - 1
+					continue
+				}
+				msgs = append(msgs, model.Msg{Role: "tool", Content: e.runCall(ctx, c), ToolCallID: callID(i)})
+			}
+		}
+		if err := st.Save(); err != nil {
+			return msgs, "", "", err
+		}
+		if sup.Repeating() {
+			e.note("[agent] the model repeated the same call 3 times: ending this attempt")
+			return msgs, "", "", nil
+		}
+	}
+}
+
+// openWork returns what a hunt or investigation would leave open if it ended now; "" for nothing.
+func (e *Engine) openWork(execs []blackboard.Exec) string {
+	if e.Tools.Extra != nil && e.Tools.Extra.Recon != nil {
+		ls, more := e.Tools.ReconOpen(reconWorth, 6)
+		if len(ls) > 0 {
+			s := "[osm] These recon leads are still open:\n  " + strings.Join(ls, "\n  ")
+			if more > 0 {
+				s += fmt.Sprintf("\n  and %d more", more)
+			}
+			s += "\nTake the ones that can still change the picture. Close those that can't with recon_note and a reason. Then write the report."
+			return s
+		}
+	}
+	if investigated(execs) < reconCalls {
+		return reminder(e.State.Log())
+	}
+	ls, more := e.Tools.ReconOpen(reconWorth, 6)
+	if len(ls) == 0 {
+		return ""
+	}
+	if more > 0 {
+		ls = append(ls, fmt.Sprintf("and %d more (recon_map)", more))
+	}
+	return "[osm] These leads are still open:\n  " + strings.Join(ls, "\n  ") + "\nTake the ones that can still change the picture. " +
+		"Close those that can't with recon_note and a reason. Then write the report."
+}
+
+// reconEnd returns the map view for a report that has to be written now.
+func (e *Engine) reconEnd() string {
+	if v := e.Tools.ReconView(2500); v != "" {
+		return "\n\n" + v
+	}
+	return ""
+}
+
+const (
+	reconWorth = 60
+	reconNear  = 25
+	reconCalls = 3
+)
+
+func investigated(execs []blackboard.Exec) (n int) {
+	for _, x := range execs {
+		if x.Tool == "recon_lookup" || x.Tool == "recon_probe" || x.Tool == "recon_ports" {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *Engine) hunted(execs []blackboard.Exec) bool {
+	if investigated(execs) >= reconCalls {
+		return true
+	}
+	n := 0
+	for _, x := range execs {
+		if x.Ran && (x.Tool == "request_as" || x.Tool == "prove_access" || x.Tool == "prove_change") {
+			n++
+		}
+	}
+	return n >= huntCalls
+}
+
+// Schema returns the job's tools, plus delegate when offered.
+func (e *Engine) Schema() json.RawMessage {
+	s := e.Tools.Schema()
+	trimmed := strings.TrimSpace(string(s))
+	if trimmed == "" {
+		trimmed = "[]"
+	}
+	if trimmed == "[]" {
+		trimmed = "[]"
+	}
+	base := strings.TrimSuffix(trimmed, "]")
+	if base != "[" {
+		base += ", "
+	}
+	base += `{"type":"function","function":{"name":"coverage_assess","description":"Record a coverage assessment backed by existing Blackboard execution evidence. COMPLETED needs NEGATIVE or accepted FINDING outcome.","parameters":{"type":"object","properties":{"cell_id":{"type":"string"},"status":{"type":"string","enum":["ATTEMPTED","COMPLETED","BLOCKED","INCONCLUSIVE"]},"outcome":{"type":"string","enum":["NEGATIVE","FINDING"]},"assessment":{"type":"string"},"exec_ids":{"type":"array","items":{"type":"string"}},"blocked_input":{"type":"string"}},"required":["cell_id","status","assessment"]}}}`
+	base += `, {"type":"function","function":{"name":"coverage_seed","description":"Add a NOT_TESTED coverage cell for an in-scope asset and endpoint. The reason describes why this test target is in scope for the investigation.","parameters":{"type":"object","properties":{"asset":{"type":"string"},"endpoint":{"type":"string"},"parameter":{"type":"string"},"vuln_class":{"type":"string"},"reason":{"type":"string"}},"required":["asset","endpoint","vuln_class","reason"]}}}`
+	if e.Cfg.Delegate {
+		base += ", " + delegateSchema(e.Cfg.Agents)
+	}
+	return json.RawMessage(base + "]")
+}

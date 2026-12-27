@@ -1,0 +1,196 @@
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"caesar-osm/modules/model"
+)
+
+// ReviewerMode controls when the independent Reviewer role evaluates proposed claims (ADR-6).
+type ReviewerMode string
+
+const (
+	ReviewerModeAll       ReviewerMode = "all"       // ADR-6 (a): default when reviewer is configured
+	ReviewerModeThreshold ReviewerMode = "threshold" // ADR-6 (b/c): severity or confidence threshold
+	ReviewerModeOff       ReviewerMode = "off"
+)
+
+// ReviewerConfig configures the Reviewer dual-check behavior.
+type ReviewerConfig struct {
+	Mode                ReviewerMode `json:"mode,omitempty"`
+	MinSeverity         string       `json:"min_severity,omitempty"`
+	ConfidenceThreshold float64      `json:"confidence_threshold,omitempty"`
+}
+
+// ReviewDecision is the Reviewer's independent evaluation of a proposed claim.
+type ReviewDecision struct {
+	Concurred bool   `json:"concurred"`
+	Status    string `json:"status"` // "concurred" | "rejected" | "retest" | "unreviewed"
+	Reason    string `json:"reason"`
+	TokensIn  int    `json:"tokens_in,omitempty"`
+	TokensOut int    `json:"tokens_out,omitempty"`
+	LatencyMS int64  `json:"latency_ms,omitempty"`
+}
+
+type reviewerResponse struct {
+	Decision string `json:"decision"` // "concur" | "reject" | "retest"
+	Reason   string `json:"reason"`
+}
+
+const reviewerEvidenceLimit = 3500
+
+// ReviewClaim runs the independent Reviewer role against recorded blackboard observations
+// before a claim is promoted to a Finding (04-LLM-REASONING-ENGINE.md, ADR-6).
+func (e *Engine) ReviewClaim(
+	ctx context.Context,
+	claim string,
+	execIDs []string,
+	severity string,
+	confidence float64,
+) ReviewDecision {
+	if e == nil {
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "nil engine"}
+	}
+	cfg := e.Cfg.Reviewer
+	if cfg.Mode == ReviewerModeOff {
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "reviewer disabled"}
+	}
+
+	var prov model.Provider
+	if e.Gateway != nil {
+		prov = e.Gateway.For(model.RoleReviewer)
+	}
+	if prov == nil {
+		return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "no reviewer provider configured"}
+	}
+
+	if cfg.Mode == ReviewerModeThreshold {
+		belowConf := cfg.ConfidenceThreshold > 0 && confidence < cfg.ConfidenceThreshold
+		highSev := isHighSeverity(severity)
+		if !belowConf && !highSev {
+			return ReviewDecision{Concurred: true, Status: "unreviewed", Reason: "skipped below reviewer threshold"}
+		}
+	}
+
+	var obsText strings.Builder
+	obsSet := map[string]bool{}
+	for _, id := range execIDs {
+		obsSet[id] = true
+	}
+	if e.State != nil {
+		for _, ob := range e.State.Obs() {
+			if len(obsSet) > 0 && !obsSet[ob.ID] {
+				continue
+			}
+			if ob.Blocked {
+				continue
+			}
+			remaining := reviewerEvidenceLimit - obsText.Len()
+			if remaining <= 0 {
+				break
+			}
+			entry := fmt.Sprintf("[%s] tool=%s input=%q\nout=%s\n---\n", ob.ID, ob.Tool, ob.Input, ob.Out)
+			if len(entry) > remaining {
+				entry = entry[:remaining]
+				entry += "\n[evidence summary truncated; full observation remains persisted]\n"
+			}
+			obsText.WriteString(entry)
+		}
+	}
+
+	prompt := fmt.Sprintf(
+		"You are an independent security finding reviewer.\n"+
+			"Evaluate whether the claim is strictly proven by the recorded observations.\n"+
+			"Respond ONLY with JSON: {\"decision\":\"concur|reject|retest\",\"reason\":\"...\"}.\n\n"+
+			"Claim: %s\n\nObservations:\n%s",
+		claim, obsText.String(),
+	)
+
+	start := time.Now()
+	// Reviewer output must fit a small deterministic JSON response. High
+	// reasoning effort can consume this entire cap before emitting JSON, which
+	// correctly fails closed but makes an otherwise usable reviewer unusable.
+	rep, err := prov.Complete(ctx, []model.Msg{{Role: "user", Content: prompt}}, nil, model.Params{MaxTokens: 2048, Effort: "off"})
+	latency := time.Since(start).Milliseconds()
+	if e.Usage != nil {
+		e.Usage.Record(model.RoleReviewer, rep)
+	}
+	if err != nil {
+		dec := ReviewDecision{
+			Concurred: false,
+			Status:    "retest",
+			Reason:    "reviewer error: " + err.Error(),
+			LatencyMS: latency,
+		}
+		e.logReviewAudit(claim, dec)
+		return dec
+	}
+
+	var parsed reviewerResponse
+	if jerr := json.Unmarshal([]byte(extractJSONObject(rep.Msg.Content)), &parsed); jerr != nil {
+		// Fail closed on unparseable reviewer output: require retest rather than silent pass.
+		reason := "unparseable reviewer response"
+		if rep.Cut {
+			reason = "reviewer response truncated at token budget"
+		}
+		dec := ReviewDecision{
+			Concurred: false,
+			Status:    "retest",
+			Reason:    reason,
+			TokensIn:  rep.PromptTokens,
+			TokensOut: rep.GenTokens,
+			LatencyMS: latency,
+		}
+		e.logReviewAudit(claim, dec)
+		return dec
+	}
+
+	var dec ReviewDecision
+	switch strings.ToLower(strings.TrimSpace(parsed.Decision)) {
+	case "concur":
+		dec = ReviewDecision{Concurred: true, Status: "concurred", Reason: parsed.Reason}
+	case "reject":
+		dec = ReviewDecision{Concurred: false, Status: "rejected", Reason: parsed.Reason}
+	default:
+		dec = ReviewDecision{Concurred: false, Status: "retest", Reason: parsed.Reason}
+	}
+	dec.TokensIn = rep.PromptTokens
+	dec.TokensOut = rep.GenTokens
+	dec.LatencyMS = latency
+	e.logReviewAudit(claim, dec)
+	return dec
+}
+
+func (e *Engine) logReviewAudit(claim string, dec ReviewDecision) {
+	_ = e.auditWrite("reviewer_verdict", map[string]any{
+		"claim":      claim,
+		"concurred":  dec.Concurred,
+		"status":     dec.Status,
+		"reason":     dec.Reason,
+		"tokens_in":  dec.TokensIn,
+		"tokens_out": dec.TokensOut,
+		"latency_ms": dec.LatencyMS,
+	})
+}
+
+func isHighSeverity(sev string) bool {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical", "high":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return s
+}
