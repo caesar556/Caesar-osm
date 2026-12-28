@@ -140,6 +140,48 @@ func TestBuildGatewayAndConnectivity(t *testing.T) {
 	}
 }
 
+func TestConnectivityFallsBackToChatEndpointWhenModelsListingIsAbsent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			http.NotFound(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Missing or invalid Authorization header."}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+	status, _, err := cfg.TestConnectivity(context.Background(), "local")
+	if err != nil {
+		t.Fatalf("TestConnectivity should treat a present chat route as reachable: %v", err)
+	}
+	if !strings.Contains(status, "chat endpoint reachable") {
+		t.Fatalf("expected chat-endpoint fallback status, got %q", status)
+	}
+}
+
+func TestConnectivityFailsWhenNeitherModelsNorChatEndpointAnswers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+	if _, _, err := cfg.TestConnectivity(context.Background(), "local"); err == nil {
+		t.Fatal("expected connectivity failure when no provider route answers")
+	}
+}
+
 func TestLegacyConfigMigrationAndEnvBraces(t *testing.T) {
 	t.Setenv("LEGACY_KEY", "sk-legacy-1234567890")
 	dir := t.TempDir()

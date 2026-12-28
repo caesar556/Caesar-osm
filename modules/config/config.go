@@ -3,10 +3,12 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -533,12 +535,40 @@ func (c Config) BuildGateway(stream func(think bool, text string), busy func(why
 	return gw, execClient, execCfg, nil
 }
 
-// TestConnectivity checks whether the named provider endpoint is reachable (GET /models or HTTP probe).
+// chatProbe asks the provider's chat endpoint for a route-level answer: a body-bearing 4xx
+// (auth, validation) still proves the endpoint exists and the server is up, unlike 404/405.
+func (c Config) chatProbe(ctx context.Context, hc *http.Client, p ProviderConfig, path string) (status int, latency time.Duration, err error) {
+	url := strings.TrimRight(p.BaseURL, "/") + path
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_completion_tokens":1}`, cmp.Or(p.Model, "ping"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return 0, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key := p.ResolveAPIKey(); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	latency = time.Since(start)
+	if err != nil {
+		return 0, latency, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	return resp.StatusCode, latency, nil
+}
+
+// TestConnectivity checks whether the named provider endpoint is reachable. GET /models is the
+// primary probe; providers that expose no model listing (Gemini's OpenAI-compatible layer) are
+// probed through POST /chat/completions instead, where any response other than 404/405 means the
+// chat route exists and the server answered.
 func (c Config) TestConnectivity(ctx context.Context, name string) (status string, latency time.Duration, err error) {
 	p, ok := c.Providers[name]
 	if !ok {
 		return "", 0, fmt.Errorf("provider %q not found", name)
 	}
+	hc := &http.Client{Timeout: 8 * time.Second}
 	url := strings.TrimRight(p.BaseURL, "/") + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -547,7 +577,6 @@ func (c Config) TestConnectivity(ctx context.Context, name string) (status strin
 	if key := p.ResolveAPIKey(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	hc := &http.Client{Timeout: 8 * time.Second}
 	start := time.Now()
 	resp, err := hc.Do(req)
 	latency = time.Since(start)
@@ -558,5 +587,16 @@ func (c Config) TestConnectivity(ctx context.Context, name string) (status strin
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return fmt.Sprintf("HTTP %d OK", resp.StatusCode), latency, nil
 	}
-	return fmt.Sprintf("HTTP %d", resp.StatusCode), latency, fmt.Errorf("provider returned status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		return fmt.Sprintf("HTTP %d", resp.StatusCode), latency, fmt.Errorf("provider returned status %d", resp.StatusCode)
+	}
+	code, chatLatency, perr := c.chatProbe(ctx, hc, p, "/chat/completions")
+	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == 0 {
+		reason := fmt.Sprintf("no /models listing and chat endpoint unreachable")
+		if perr != nil {
+			reason = perr.Error()
+		}
+		return "", chatLatency, fmt.Errorf("provider %q: %s", name, reason)
+	}
+	return fmt.Sprintf("chat endpoint reachable (HTTP %d; no /models listing)", code), chatLatency, nil
 }
