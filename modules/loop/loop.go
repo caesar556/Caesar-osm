@@ -99,6 +99,11 @@ type Engine struct {
 	Domain         string             // active engagement domain for Intel reporting
 	Cfg            Config
 
+	// Learned from provider 413/429 responses with an explicit per-minute token limit.
+	tpmMu         sync.Mutex
+	tpmLimit      int
+	tpmRetryAfter time.Duration
+
 	supMu  sync.Mutex
 	crewMu sync.Mutex // protects crew and helper fields
 	crew   []*helper  // the conversation's helpers, id = index+1; only the turn's goroutine adds
@@ -178,8 +183,35 @@ func (e *Engine) note(format string, a ...any) {
 
 func (e *Engine) reply() int { return cmp.Or(e.Cfg.Reply, replyRoom) }
 
+func (e *Engine) SetRateLimit(limit int, wait time.Duration) {
+	if e == nil || limit <= 0 && wait <= 0 {
+		return
+	}
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	if limit > 0 {
+		e.tpmLimit = limit
+	}
+	if wait > 0 {
+		e.tpmRetryAfter = wait
+	}
+}
+
+func (e *Engine) rateLimit() (int, time.Duration) {
+	if e == nil {
+		return 0, 0
+	}
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	return e.tpmLimit, e.tpmRetryAfter
+}
+
 func (e *Engine) params() model.Params {
-	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: e.reply(), Effort: e.Cfg.Effort}
+	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: e.reply(), Effort: e.Cfg.Effort, Operation: "investigation"}
+	if limit, _ := e.rateLimit(); limit > 0 {
+		// Leave prompt room under the provider's per-minute token budget.
+		p.MaxTokens = max(256, min(p.MaxTokens, limit/2))
+	}
 	if eff, _ := model.NormalizeEffort(p.Effort); eff != "" && eff != "off" {
 		p.Temperature, p.TopP = 0.6, 0.95
 	}
@@ -343,8 +375,28 @@ func (e *Engine) finish(status, reason string) (string, error) {
 		_ = e.Intel.ExtractLessons(dom)
 	}
 	_ = e.auditWrite("end", map[string]any{"status": status, "reason": reason})
-	e.note("[agent] %s %s", status, reason)
+	e.note("[agent] %s %s", status, cleanReason(reason))
 	return status, e.State.Save()
+}
+
+// cleanReason strips raw provider JSON and organization identifiers from
+// user-facing failure notes; the full reason stays in the audit log.
+func cleanReason(s string) string {
+	if idx := strings.Index(s, "{"); idx >= 0 && strings.Contains(strings.ToLower(s), `"error"`) {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if i := strings.Index(s, " in organization `"); i >= 0 {
+		if j := strings.Index(s[i:], " on "); j >= 0 {
+			s = s[:i] + s[i+j:]
+		} else {
+			s = s[:i]
+		}
+	}
+	s = strings.TrimSpace(s)
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
 }
 
 // flagName: HTB{...}, picoCTF{...}, flag{...}: what counts as a flag where nobody spoke of one.

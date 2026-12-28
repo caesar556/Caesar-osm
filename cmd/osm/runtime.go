@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,9 @@ type App struct {
 	caidoCli            *caido.Client
 	intelMgr            *intel.Manager
 	usage               *model.UsageTracker
+	usageMu             sync.Mutex
+	usageLog            []model.UsageRecord
+	rateLimitEvents     int
 	msgs                []model.Msg
 	chatMsgs            []model.Msg
 	pendingScope        string
@@ -99,6 +103,66 @@ func NewApp(cfg config.Config, cfgPath, runsDir string, ui *UI) *App {
 		usage:   model.NewUsageTracker(),
 		lineCh:  make(chan string, 32),
 		readyCh: make(chan struct{}, 1),
+	}
+}
+
+// recordUsage stores a bounded, sanitized per-request token sample.
+func (a *App) recordUsage(r model.UsageRecord) {
+	a.usageMu.Lock()
+	defer a.usageMu.Unlock()
+	const maxSamples = 200
+	if len(a.usageLog) >= maxSamples {
+		copy(a.usageLog, a.usageLog[1:])
+		a.usageLog = a.usageLog[:maxSamples-1]
+	}
+	a.usageLog = append(a.usageLog, r)
+	if r.RateLimited {
+		a.rateLimitEvents++
+	}
+	if r.RateLimitLimit > 0 || r.RetryAfter > 0 {
+		a.mu.Lock()
+		eng := a.engine
+		a.mu.Unlock()
+		if eng != nil {
+			eng.SetRateLimit(r.RateLimitLimit, r.RetryAfter)
+		}
+	}
+}
+
+func (a *App) usageSamples() ([]model.UsageRecord, int) {
+	a.usageMu.Lock()
+	defer a.usageMu.Unlock()
+	return append([]model.UsageRecord(nil), a.usageLog...), a.rateLimitEvents
+}
+
+// attachUsage wires token observability onto a provider without changing its behavior.
+func attachUsage(p model.Provider, fn func(model.UsageRecord)) {
+	switch v := p.(type) {
+	case *model.ClientProvider:
+		if v != nil && v.Client != nil {
+			v.Client.OnUsage = fn
+			// Callers (completeChat / loop.Turn) pace provider windows with visible
+			// status; keep one client-level busy retry to avoid layered waits.
+			if v.Client.MaxRetries <= 0 {
+				v.Client.MaxRetries = 1
+			}
+		}
+	case *model.FallbackProvider:
+		if v != nil {
+			attachUsage(v.Primary, fn)
+			attachUsage(v.Secondary, fn)
+		}
+	}
+}
+
+func (a *App) attachGatewayUsage(gw model.Gateway) {
+	rg, ok := gw.(*model.RoleGateway)
+	if !ok || rg == nil {
+		return
+	}
+	attachUsage(rg.Default, a.recordUsage)
+	for _, p := range rg.Providers {
+		attachUsage(p, a.recordUsage)
 	}
 }
 
@@ -290,10 +354,7 @@ func (a *App) handleSlash(ctx context.Context, input string) (exit bool, code in
 		_ = a.CancelActive()
 		return true, 0
 	case "/help":
-		if arg != "" {
-			a.ui.Info("Command-specific help is not available yet; showing the full command reference.")
-		}
-		a.showHelp()
+		a.handleHelp(arg)
 	case "/status":
 		a.showStatus()
 	case "/sessions", "/resume":
@@ -494,6 +555,7 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 		a.ui.Err("Failed to configure agent runtime: " + err.Error())
 		return
 	}
+	a.attachGatewayUsage(eng.Gateway)
 
 	doneCh := make(chan struct{})
 	runCtx, cancel := context.WithCancel(ctx)
@@ -507,6 +569,7 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 	bus.StartDispatcher(runCtx, a.ui.HandleEvent)
 
 	go func() {
+		defer a.ui.StopActivity()
 		defer func() {
 			bus.Close()
 			a.running.Store(false)
@@ -518,6 +581,7 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 		}()
 
 		bus.EmitCritical(UIEvent{Kind: EvPhase, Text: "Autonomous Investigation Active"})
+		bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "OSM is thinking..."})
 		status, runErr := eng.Run(runCtx)
 		a.finishRunExport()
 		if strings.TrimSpace(eng.Answer) != "" {
@@ -583,6 +647,10 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	execCli.OnUsage = a.recordUsage
+	// loop.Turn handles per-minute waits and context compaction; bound the
+	// client's own retries so the two layers do not wait through the same window twice.
+	execCli.MaxRetries = 1
 
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
@@ -822,6 +890,7 @@ func (a *App) CancelActive() bool {
 		return false
 	}
 	cancel()
+	a.ui.StopActivity()
 	a.ui.Note("Stopping investigation and saving state...")
 	if st != nil {
 		_ = st.Save()
@@ -1016,6 +1085,95 @@ func (a *App) currentTargetLabel() string {
 		return truncateRunes(a.pendingScope, 28)
 	}
 	return ""
+}
+
+// commandUsage gives concise, actionable usage for slash commands.
+var commandUsage = map[string]string{
+	"/models":        "/models [provider|provider/model] — list providers or switch active model",
+	"/connect":       "/connect [provider] — connect a preset or custom LLM provider",
+	"/test-provider": "/test-provider [name] — test connectivity to an LLM provider",
+	"/new":           "/new — start a fresh conversation and session",
+	"/clear":         "/clear — clear screen and start a fresh conversation",
+	"/resume":        "/resume [session-id] — continue an earlier investigation",
+	"/sessions":      "/sessions — list saved Blackboard investigation sessions",
+	"/open":          "/open <session-id> — open a saved session",
+	"/retry":         "/retry — send your last message again",
+	"/compact":       "/compact — keep conversation summary, drop older messages",
+	"/goal":          "/goal [max N | status | clear | TEXT] — work toward a persistent objective",
+	"/ctf":           "/ctf [URL] [description] — solve a CTF challenge",
+	"/recon":         "/recon [TARGET] — inspect or open recon maps",
+	"/graph":         "/graph — inspect the active attack surface graph",
+	"/think":         "/think [off|low|medium|high|xhigh] — reasoning effort (bare cycles)",
+	"/steps":         "/steps [N] — max tool steps per investigation",
+	"/scope":         "/scope <TARGETS | file PATH> — hosts/CIDRs/wildcards the agent may touch (!HOST excludes)",
+	"/workspace":     "/workspace [NAME | new NAME | show | delete NAME] — per-target scope, rules, and accounts",
+	"/accounts":      "/accounts [add NAME | from ID NAME | private NAME VAL | renew NAME CMD | forget NAME] — test accounts",
+	"/mode":          "/mode [ask|auto_safe|yolo|plan] — human-in-the-loop approval mode",
+	"/plan":          "/plan <task> — look only: read and plan without making changes",
+	"/tasks":         "/tasks — show the Blackboard task list",
+	"/findings":      "/findings — show Evidence Gate verdicts and verified findings",
+	"/btw":           "/btw <question> — side question without mutating investigation state",
+	"/clip":          "/clip — show the last copied text (~/.osm/clipboard.txt)",
+	"/copy":          "/copy — copy the last assistant answer to clipboard",
+	"/context":       "/context — show context window budget and token estimate",
+	"/status":        "/status — show active session, scope, coverage, findings, and usage",
+	"/cost":          "/cost — show token usage and call counts per role",
+	"/doctor":        "/doctor — check model server, sandbox, config, skills, and CLI tools",
+	"/skills":        "/skills — list playbooks in ./skills and ~/.osm/skills",
+	"/lessons":       "/lessons [forget NAME] — list or remove learned lessons",
+	"/memory":        "/memory [show | add <note> | clear] — persistent notes",
+	"/report":        "/report [FILE] — export verified findings (.md, .json, .sarif)",
+	"/writeup":       "/writeup [FILE] — write a security report or CTF writeup",
+	"/export":        "/export [FILE] — export conversation and findings as Markdown",
+	"/save-session":  "/save-session [PARENT] — save full recon and session data",
+	"/jobs":          "/jobs [stop N] — list or stop background OS/agent jobs",
+	"/agents":        "/agents [N | stop N | max N] — inspect or control helper agents",
+	"/checkpoint":    "/checkpoint — save a snapshot of the working directory",
+	"/undo":          "/undo [list | N] — restore working directory from a checkpoint",
+	"/hooks":         "/hooks [add <before|after> <tool_glob> <cmd> | clear] — tool hooks",
+	"/rules":         "/rules [header K: V | rate N | note TEXT | onebug | done H B | callback ADDR | clear] — program rules",
+	"/caido":         "/caido [connect [URL] | scope | off] — Caido proxy integration",
+	"/mcp":           "/mcp [add <name> <url|cmd...> | remove <name>] — MCP servers",
+	"/tools":         "/tools — show all agent tool groups and external pentest binaries",
+	"/install-tools": "/install-tools [all | NAME...] — install missing CLI tools",
+	"/update-tools":  "/update-tools — update installed CLI tools",
+	"/pause":         "/pause — stop the active investigation and save state",
+	"/version":       "/version — show version",
+	"/help":          "/help [command] — list commands or show usage for one command",
+	"/exit":          "/exit — quit OSM",
+}
+
+func (a *App) handleHelp(arg string) {
+	fields := strings.Fields(arg)
+	cmd := ""
+	if len(fields) > 0 {
+		cmd = strings.ToLower(fields[0])
+	}
+	if cmd != "" {
+		if canonical, ok := slashAliases[cmd]; ok {
+			cmd = canonical
+		}
+		if usage, ok := commandUsage[cmd]; ok {
+			a.ui.Info(usage)
+		} else {
+			a.ui.Warn(fmt.Sprintf("Unknown command %q. Type /help to list commands.", cmd))
+		}
+		return
+	}
+	a.showHelp()
+	rows := make([][]string, 0, len(slashMenuItems))
+	for _, it := range slashMenuItems {
+		rows = append(rows, []string{it.Label, it.Detail})
+	}
+	a.ui.RenderTable([]string{"Command", "Usage"}, rows)
+	var aliases []string
+	for k, v := range slashAliases {
+		if k != v {
+			aliases = append(aliases, k+" → "+v)
+		}
+	}
+	slices.Sort(aliases)
+	a.ui.Info("Aliases: " + strings.Join(aliases, ", "))
 }
 
 func (a *App) showHelp() {

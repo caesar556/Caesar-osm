@@ -6,6 +6,7 @@ package model
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,6 +75,136 @@ func (c *Client) mask(s string) string {
 // busyTries times, after the time it names or 2, 4, 8, 16, then 30 s: a big model can take minutes to load again.
 var busyTries, busyWait = 8, 2 * time.Second
 
+// DefaultMaxRetries is the busy retry budget when Client.MaxRetries is unset.
+var DefaultMaxRetries = 8
+
+// MaxRateLimitRetries bounds retries when the provider explicitly states a limit
+// or retry-after wait (e.g. RPM 3 / retry in 20s): waiting 8 windows is a retry storm.
+var MaxRateLimitRetries = 3
+
+// RateLimitError identifies an HTTP 429 response, preserving the original error for logs/debug
+// while giving the UI a clean, categorized explanation.
+type RateLimitError struct {
+	Status     int // HTTP status (429 or 413)
+	Model      string
+	Limit      int
+	Requested  int
+	Used       int
+	RetryAfter time.Duration
+	Cause      error
+}
+
+func (e *RateLimitError) Error() string {
+	status := e.Status
+	if status == 0 {
+		status = http.StatusTooManyRequests
+	}
+	msg := fmt.Sprintf("HTTP %d rate limit reached", status)
+	if e.Model != "" {
+		msg += " for " + e.Model
+	}
+	if e.Limit > 0 {
+		msg += fmt.Sprintf(" (limit %d tokens per minute", e.Limit)
+		if e.Requested > 0 {
+			msg += fmt.Sprintf(", requested %d", e.Requested)
+		}
+		if e.Used > 0 {
+			msg += fmt.Sprintf(", used %d", e.Used)
+		}
+		msg += ")"
+	}
+	if e.RetryAfter > 0 {
+		msg += "; retry after " + e.RetryAfter.String()
+	}
+	if e.Limit > 0 && e.Requested+e.Used > e.Limit {
+		msg += "; the request exceeded the available token budget"
+	}
+	return msg
+}
+
+func (e *RateLimitError) Unwrap() error { return e.Cause }
+
+// rateLimitInfo holds the provider's explicit rate-limit hints, when present.
+type rateLimitInfo struct {
+	retryAfter time.Duration // -1 = none
+	limit      int
+	requested  int
+	used       int
+}
+
+var (
+	tpmLimitRE     = regexp.MustCompile(`(?i)(?:tpm|tokens? per minute)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}tpm`)
+	rpmLimitRE     = regexp.MustCompile(`(?i)(?:rpm|requests? per minute)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}rpm`)
+	tpmRequestedRE = regexp.MustCompile(`(?i)requested\s*[:=]?\s*(\d+)`)
+	tpmUsedRE      = regexp.MustCompile(`(?i)used\s*[:=]?\s*(\d+)`)
+	tryAgainRE     = regexp.MustCompile(`(?i)try again in\s*(\d+(?:\.\d+)?)\s*(ms|s|seconds?|m|minutes?)`)
+)
+
+// RateLimitDetails extracts a provider's stated limit and wait from any error
+// returned by Chat (413 or 429), so callers can shrink context and pace retries.
+func RateLimitDetails(err error) (limit, requested, used int, retryAfter time.Duration, ok bool) {
+	if err == nil {
+		return 0, 0, 0, 0, false
+	}
+	var rl *RateLimitError
+	if errors.As(err, &rl) {
+		return rl.Limit, rl.Requested, rl.Used, rl.RetryAfter, rl.Limit > 0 || rl.RetryAfter > 0
+	}
+	var a again
+	if errors.As(err, &a) && (a.rl.limit > 0 || a.after > 0) {
+		return a.rl.limit, a.rl.requested, a.rl.used, a.after, true
+	}
+	info := parseRateLimit([]byte(err.Error()), "")
+	return info.limit, info.requested, info.used, info.retryAfter, info.limit > 0 || info.retryAfter > 0
+}
+
+func parseRateLimit(raw []byte, header string) rateLimitInfo {
+	info := rateLimitInfo{retryAfter: -1}
+	if header != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && n >= 0 {
+			info.retryAfter = time.Duration(n) * time.Second
+		} else if t, err := http.ParseTime(header); err == nil {
+			info.retryAfter = max(0, time.Until(t))
+		}
+	}
+	s := string(raw)
+	if info.retryAfter < 0 {
+		if m := tryAgainRE.FindStringSubmatch(s); m != nil {
+			if n, err := strconv.ParseFloat(m[1], 64); err == nil {
+				unit := strings.ToLower(m[2])
+				switch {
+				case strings.HasPrefix(unit, "ms"):
+					info.retryAfter = time.Duration(n * float64(time.Millisecond))
+				case strings.HasPrefix(unit, "m"):
+					info.retryAfter = time.Duration(n * float64(time.Minute))
+				default:
+					info.retryAfter = time.Duration(n * float64(time.Second))
+				}
+			}
+		}
+	}
+	if m := tpmLimitRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
+			info.limit = v
+		}
+	} else if m := rpmLimitRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
+			info.limit = v
+		}
+	}
+	if m := tpmRequestedRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			info.requested = v
+		}
+	}
+	if m := tpmUsedRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			info.used = v
+		}
+	}
+	return info
+}
+
 // answered: the server URLs that gave a whole reply in this process. A first request that can't connect is a wrong
 // address or a server nobody started: that is said at once.
 var answered sync.Map
@@ -84,6 +215,7 @@ var errCut = errors.New("the stream ended before the reply finished")
 type again struct {
 	err   error
 	after time.Duration
+	rl    rateLimitInfo
 }
 
 func (a again) Error() string { return a.err.Error() }
@@ -95,7 +227,7 @@ func (c *Client) dropped(ctx context.Context, err error) error {
 	if _, ok := answered.Load(c.URL); !ok || ctx.Err() != nil || errors.As(err, &ne) && ne.Timeout() {
 		return err
 	}
-	return again{err, -1}
+	return again{err: err, after: -1}
 }
 
 // Chat sends one non-streaming completion request.
@@ -157,18 +289,65 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	cuts, downsizes := 0, 0
+	maxRetries := c.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = DefaultMaxRetries
+	}
+	cuts, downsizes, tpmDownsizes := 0, 0, 0
 	for try := 0; ; try++ {
-		rep, err := c.send(ctx, hc, body)
+		start := time.Now()
+		rep, status, err := c.send(ctx, hc, body)
 		var a again
+		_ = errors.As(err, &a)
+		c.recordUsage(UsageRecord{
+			Model:          c.Model,
+			Operation:      p.Operation,
+			PromptTokens:   rep.PromptTokens,
+			GenTokens:      rep.GenTokens,
+			Duration:       time.Since(start),
+			Retries:        try,
+			RateLimited:    status == http.StatusTooManyRequests || status == http.StatusRequestEntityTooLarge && a.rl.limit > 0,
+			RateLimitLimit: a.rl.limit,
+			RetryAfter:     a.after,
+			Status:         status,
+			Error:          errorCategory(status, err),
+		}, len(body))
 		if err == nil {
 			answered.Store(c.URL, true)
 			return rep, nil
 		}
-		if isRequestTooLarge(err) && downsizes < 4 && p.MaxTokens > 128 {
-			// Hosted providers may reject an otherwise valid request when prompt plus
-			// completion allowance exceeds a per-request or TPM budget. Reduce only
-			// the completion allowance; preserve the exact prompt and tool history.
+		// A 413 whose body names a TPM limit needs prompt reduction, not just a
+		// smaller completion allowance. Reduce completion once, then let the
+		// caller compact context; never retry the same oversized body 4 times.
+		tooLarge := isRequestTooLarge(err)
+		if tooLarge && a.rl.limit > 0 {
+			if tpmDownsizes < 1 && p.MaxTokens > 256 {
+				p.MaxTokens = max(256, p.MaxTokens/2)
+				field := "max_tokens"
+				if c.Key != "" {
+					field = "max_completion_tokens"
+				}
+				req[field] = p.MaxTokens
+				body, err = json.Marshal(req)
+				if err != nil {
+					return Reply{}, err
+				}
+				tpmDownsizes++
+				continue
+			}
+			return Reply{}, &RateLimitError{
+				Status:     status,
+				Model:      c.Model,
+				Limit:      a.rl.limit,
+				Requested:  a.rl.requested,
+				Used:       a.rl.used,
+				RetryAfter: a.after,
+				Cause:      err,
+			}
+		}
+		if tooLarge && downsizes < 4 && p.MaxTokens > 128 {
+			// Generic HTTP 413: reduce only the completion allowance; preserve
+			// the exact prompt and tool history.
 			p.MaxTokens = max(128, p.MaxTokens/2)
 			field := "max_tokens"
 			if c.Key != "" {
@@ -182,11 +361,65 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 			downsizes++
 			continue
 		}
+		// A 429 whose body states the TPM limit, requested and already-used tokens
+		// tells us the request itself exceeds the remaining budget. Never retry it
+		// unchanged: shrink the completion allowance by the excess, or fail cleanly.
+		overBudget := status == http.StatusTooManyRequests && errors.As(err, &a) &&
+			a.rl.limit > 0 && a.rl.requested > 0 && a.rl.requested+a.rl.used > a.rl.limit
+		if overBudget && tpmDownsizes < 2 && p.MaxTokens > 128 {
+			excess := a.rl.requested + a.rl.used - a.rl.limit + 32
+			next := max(128, p.MaxTokens-excess)
+			if next < p.MaxTokens {
+				p.MaxTokens = next
+				field := "max_tokens"
+				if c.Key != "" {
+					field = "max_completion_tokens"
+				}
+				req[field] = p.MaxTokens
+				body, err = json.Marshal(req)
+				if err != nil {
+					return Reply{}, err
+				}
+				tpmDownsizes++
+				continue
+			}
+		}
+		retryBudget := maxRetries
+		if status == http.StatusTooManyRequests && errors.As(err, &a) &&
+			(a.after >= 0 || a.rl.limit > 0) && c.MaxRetries <= 0 && retryBudget > MaxRateLimitRetries {
+			// A provider that states an explicit wait/limit (e.g. RPM 3, retry in 20s)
+			// gets a bounded retry budget instead of waiting through 8 full windows.
+			retryBudget = MaxRateLimitRetries
+		}
 		if errors.Is(err, errCut) { // every try costs the whole reply again
 			cuts++
 		}
-		if !errors.As(err, &a) || try == busyTries || cuts > 2 {
+		if !errors.As(err, &a) || try >= retryBudget || cuts > 2 {
+			if status == http.StatusTooManyRequests && !isQuotaError([]byte(err.Error())) {
+				return Reply{}, &RateLimitError{
+					Status:     status,
+					Model:      c.Model,
+					Limit:      a.rl.limit,
+					Requested:  a.rl.requested,
+					Used:       a.rl.used,
+					RetryAfter: a.after,
+					Cause:      err,
+				}
+			}
 			return Reply{}, err
+		}
+		if overBudget {
+			// Cannot shrink the completion allowance further: retrying the same
+			// oversized body is a retry storm. Return a controlled error instead.
+			return Reply{}, &RateLimitError{
+				Status:     status,
+				Model:      c.Model,
+				Limit:      a.rl.limit,
+				Requested:  a.rl.requested,
+				Used:       a.rl.used,
+				RetryAfter: a.after,
+				Cause:      err,
+			}
 		}
 		wait := min(busyWait<<try, 15*busyWait)
 		if a.after >= 0 {
@@ -196,7 +429,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 			return Reply{}, err
 		}
 		if c.Busy != nil {
-			c.Busy(fmt.Sprintf("asking again in %s: %s", wait, strings.Join(strings.Fields(err.Error()), " ")))
+			c.Busy(fmt.Sprintf("asking again in %s (retry %d/%d): %s", wait, try+1, retryBudget, strings.Join(strings.Fields(err.Error()), " ")))
 		}
 		select {
 		case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/4+1))): // helpers must not all come back at once
@@ -206,15 +439,42 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 	}
 }
 
+func (c *Client) recordUsage(r UsageRecord, bodyBytes int) {
+	if c.OnUsage == nil {
+		return
+	}
+	if r.PromptTokens == 0 && r.GenTokens == 0 {
+		r.PromptTokens = max(1, (bodyBytes+3)/4)
+		r.Estimated = true
+	}
+	r.TotalTokens = r.PromptTokens + r.GenTokens
+	c.OnUsage(r)
+}
+
+func errorCategory(status int, err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case status > 0:
+		return fmt.Sprintf("http_%d", status)
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "request_failed"
+	}
+}
+
 func isRequestTooLarge(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "HTTP 413") || strings.Contains(strings.ToLower(err.Error()), "request too large"))
 }
 
-// send asks once.
-func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply, error) {
+// send asks once; status is returned for rate-limit and observability handling.
+func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply, int, error) {
 	hr, err := http.NewRequestWithContext(ctx, "POST", strings.TrimSuffix(c.URL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return Reply{}, err
+		return Reply{}, 0, err
 	}
 	hr.Header.Set("Content-Type", "application/json")
 	if c.Key != "" {
@@ -223,7 +483,7 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 	start := time.Now()
 	resp, err := hc.Do(hr)
 	if err != nil {
-		return Reply{}, c.dropped(ctx, fmt.Errorf("model server: %w", err))
+		return Reply{}, 0, c.dropped(ctx, fmt.Errorf("model server: %w", err))
 	}
 	defer resp.Body.Close()
 	var rep Reply
@@ -232,26 +492,30 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 			if errors.Is(err, errCut) {
 				err = c.dropped(ctx, err)
 			}
-			return Reply{}, err
+			return Reply{}, resp.StatusCode, err
 		}
 	} else { // also a server that ignored "stream"
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return Reply{}, c.dropped(ctx, fmt.Errorf("model server: %w: %w", errCut, err))
+			return Reply{}, resp.StatusCode, c.dropped(ctx, fmt.Errorf("model server: %w: %w", errCut, err))
 		}
 		if resp.StatusCode != 200 {
 			err := fmt.Errorf("model server: HTTP %d: %.300s", resp.StatusCode, raw)
 			if resp.StatusCode == 429 && isQuotaError(raw) {
-				return Reply{}, err
+				return Reply{}, resp.StatusCode, err
+			}
+			if resp.StatusCode == http.StatusRequestEntityTooLarge {
+				rl := parseRateLimit(raw, resp.Header.Get("Retry-After"))
+				if rl.limit > 0 || rl.retryAfter > 0 {
+					return Reply{}, resp.StatusCode, again{err, rl.retryAfter, rl}
+				}
+				return Reply{}, resp.StatusCode, err
 			}
 			if slices.Contains([]int{429, 502, 503, 529}, resp.StatusCode) {
-				after := time.Duration(-1)
-				if n, e := strconv.Atoi(resp.Header.Get("Retry-After")); e == nil && n >= 0 {
-					after = time.Duration(n) * time.Second
-				}
-				return Reply{}, again{err, after}
+				rl := parseRateLimit(raw, resp.Header.Get("Retry-After"))
+				return Reply{}, resp.StatusCode, again{err, rl.retryAfter, rl}
 			}
-			return Reply{}, err
+			return Reply{}, resp.StatusCode, err
 		}
 		var out struct {
 			Choices []struct {
@@ -262,10 +526,10 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 			Timings timings `json:"timings"`
 		}
 		if err := json.Unmarshal(raw, &out); err != nil {
-			return Reply{}, fmt.Errorf("model server: bad JSON: %w", err)
+			return Reply{}, resp.StatusCode, fmt.Errorf("model server: bad JSON: %w", err)
 		}
 		if len(out.Choices) == 0 {
-			return Reply{}, fmt.Errorf("model server: no choices: %.300s", raw)
+			return Reply{}, resp.StatusCode, fmt.Errorf("model server: no choices: %.300s", raw)
 		}
 		rep = Reply{Msg: out.Choices[0].Message, PromptTokens: out.Usage.Prompt, GenTokens: out.Usage.Completion, TPS: out.Timings.Gen,
 			Cut: out.Choices[0].Finish == "length"}
@@ -273,7 +537,7 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 	if rep.TPS == 0 && rep.GenTokens > 0 { // includes network and prompt time, so a lower bound
 		rep.TPS = float64(rep.GenTokens) / time.Since(start).Seconds()
 	}
-	return rep, nil
+	return rep, resp.StatusCode, nil
 }
 
 // readStream joins a streamed reply (server-sent events in OpenAI's chunk format), passing text on as it comes.

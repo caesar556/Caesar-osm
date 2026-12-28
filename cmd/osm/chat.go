@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +58,8 @@ func (a *App) StartChat(ctx context.Context, input string) {
 		a.ui.Err("Failed to initialize model provider: " + err.Error())
 		return
 	}
+	a.attachGatewayUsage(gw)
+	defer a.ui.StopActivity()
 
 	a.mu.Lock()
 	if len(a.chatMsgs) == 0 {
@@ -130,6 +135,8 @@ func (a *App) runBTW(ctx context.Context, question string) {
 		a.ui.Err("Failed to initialize model provider: " + err.Error())
 		return
 	}
+	a.attachGatewayUsage(gw)
+	defer a.ui.StopActivity()
 
 	a.mu.Lock()
 	var msgs []model.Msg
@@ -176,6 +183,52 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	bus.EmitCritical(UIEvent{Kind: EvAnswer, Text: answer})
 }
 
+// maxChatContextMessages bounds the conversation forwarded to the model. Full
+// history is still retained locally for /export and /context.
+const maxChatContextMessages = 12
+
+// defaultChatRateLimitWait bounds total time spent waiting for provider
+// per-minute windows within one conversational turn. Override with
+// OSM_CHAT_RATE_WAIT_SECONDS (0/unset = default).
+const defaultChatRateLimitWait = 5 * time.Minute
+
+func chatRateLimitWait() time.Duration {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("OSM_CHAT_RATE_WAIT_SECONDS"))); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return defaultChatRateLimitWait
+}
+
+// boundedChatMessages builds a compact, tool-call-safe copy of msgs for one model
+// request: no reasoning replay, older turns dropped, old tool outputs bounded.
+func boundedChatMessages(msgs []model.Msg) []model.Msg {
+	out := make([]model.Msg, len(msgs))
+	copy(out, msgs)
+	for i := range out {
+		out[i].Reasoning = ""
+		if out[i].Role == "tool" {
+			out[i].Content = truncateChatText(out[i].Content, 1200)
+		}
+	}
+	if len(out) <= maxChatContextMessages {
+		return out
+	}
+	start := len(out) - maxChatContextMessages
+	for start < len(out) && out[start].Role == "tool" {
+		start++
+	}
+	if start >= len(out)-1 {
+		return out
+	}
+	var system []model.Msg
+	for _, m := range out {
+		if m.Role == "system" {
+			system = append(system, m)
+		}
+	}
+	return append(system, out[start:]...)
+}
+
 // completeChat attaches only read-only public research tools to conversational turns.
 // It does not expose shell, target, or exploit tools in free-form chat.
 func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []model.Msg, params model.Params, bus *EventBus) ([]model.Msg, string, error) {
@@ -186,6 +239,7 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 	if params.MaxTokens <= 0 || params.MaxTokens > 512 {
 		params.MaxTokens = 512
 	}
+	params.Operation = "chat_research"
 	for i := range msgs {
 		if msgs[i].Role == "tool" {
 			msgs[i].Content = truncateChatText(msgs[i].Content, 1200)
@@ -216,8 +270,47 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 	}
 
 	toolCalls := 0
+	seenCalls := map[string]string{} // name + args -> compacted result, prevents duplicate work
+	seenResults := map[string]bool{} // identical compacted payloads seen in this operation
+	rateWaited := time.Duration(0)
+	rateBudget := chatRateLimitWait()
 	for turn := 0; turn < 14; turn++ {
-		rep, err := provider.Complete(ctx, msgs, schema, params)
+		if turn == 0 {
+			bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "OSM is thinking..."})
+		} else {
+			bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Preparing response..."})
+		}
+		rep, err := provider.Complete(ctx, boundedChatMessages(msgs), schema, params)
+		// Wait out provider per-minute windows and continue the same operation
+		// instead of cutting the user's work off after a few short retries.
+		for err != nil && ctx.Err() == nil {
+			_, _, _, wait, hasLimit := model.RateLimitDetails(err)
+			if !hasLimit && !isRateLimitText(err.Error()) {
+				break
+			}
+			if wait < 0 {
+				wait = 3 * time.Second
+			}
+			if wait > 30*time.Second {
+				wait = 30 * time.Second
+			}
+			if rateWaited+wait > rateBudget {
+				var rl *model.RateLimitError
+				if errors.As(err, &rl) {
+					return msgs, "", err
+				}
+				return msgs, "", &model.RateLimitError{RetryAfter: wait, Cause: err}
+			}
+			rateWaited += wait
+			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: fmt.Sprintf("waiting %s for the provider window, then continuing (%s / %s)",
+				wait.Round(time.Second), rateWaited.Round(time.Second), rateBudget.Round(time.Second))})
+			select {
+			case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/5+1))):
+			case <-ctx.Done():
+				return msgs, "", err
+			}
+			rep, err = provider.Complete(ctx, boundedChatMessages(msgs), schema, params)
+		}
 		if err != nil {
 			return msgs, "", err
 		}
@@ -230,19 +323,32 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 		if researchTools == nil {
 			return msgs, msg.Content, nil
 		}
+		bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Searching the web..."})
 		limitReached := false
 		for _, call := range msg.ToolCalls {
 			id := bus.NextExecID()
 			args := compactChatResearchArgs(call.Function.Name, call.Function.Arguments)
 			bus.EmitCritical(UIEvent{Kind: EvToolStart, ExecID: id, Tool: call.Function.Name, Args: args})
 			var result tools.Result
-			if toolCalls >= 12 {
+			key := call.Function.Name + "\x00" + args
+			if cached, ok := seenCalls[key]; ok {
+				result = tools.Result{Out: cached, Ran: true}
+			} else if toolCalls >= 12 {
 				limitReached = true
 				result = tools.Result{Out: "(not run: public research call limit reached)"}
 			} else {
 				toolCalls++
+				started := time.Now()
 				result = researchTools.Call(ctx, call.Function.Name, args)
-				result.Out = compactChatResearchResult(call.Function.Name, result.Out)
+				result.Took = time.Since(started)
+				compacted := compactChatResearchResult(call.Function.Name, result.Out)
+				seenCalls[key] = compacted
+				if seenResults[compacted] {
+					result.Out = `{"status":"duplicate","note":"identical to a result already returned in this reply; use the earlier source"}`
+				} else {
+					seenResults[compacted] = true
+					result.Out = compacted
+				}
 			}
 			bus.EmitCritical(UIEvent{Kind: EvToolDone, ExecID: id, Tool: call.Function.Name, Args: args, Out: result.Out, Result: result})
 			msgs = append(msgs, model.Msg{Role: "tool", ToolCallID: call.ID, Content: result.Out})
@@ -251,6 +357,7 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 			msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] The public research call limit for this reply has been reached. Summarize the sources and findings already returned."})
 			schema = nil
 		}
+		bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Processing search results..."})
 	}
 	return msgs, "", fmt.Errorf("public research tool loop exceeded its reply limit")
 }
@@ -281,24 +388,35 @@ func compactChatResearchResult(name, raw string) string {
 	switch name {
 	case "web_search":
 		if hits, ok := out["hits"].([]any); ok {
-			if len(hits) > 3 {
-				hits = hits[:3]
-			}
+			deduped := make([]any, 0, min(len(hits), 3))
+			seen := map[string]bool{}
 			for _, item := range hits {
-				if hit, ok := item.(map[string]any); ok {
-					delete(hit, "id")
-					delete(hit, "query_id")
-					delete(hit, "domain")
-					delete(hit, "rank")
-					delete(hit, "discovered_at")
-					if snippet, ok := hit["snippet"].(string); ok {
-						hit["snippet"] = truncateChatText(snippet, 180)
-					}
+				hit, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				url, _ := hit["url"].(string)
+				key := normalizeResearchURL(url)
+				if key == "" || seen[key] {
+					continue
+				}
+				seen[key] = true
+				clean := map[string]any{"title": hit["title"], "url": url, "provider": hit["provider"]}
+				if snippet, ok := hit["snippet"].(string); ok {
+					clean["snippet"] = truncateChatText(snippet, 180)
+				}
+				deduped = append(deduped, clean)
+				if len(deduped) >= 3 {
+					break
 				}
 			}
-			out["hits"] = hits
+			out["hits"] = deduped
 		}
 		delete(out, "query")
+		delete(out, "note")
+		if out["status"] == "ok" {
+			delete(out, "providers")
+		}
 	case "web_open":
 		delete(out, "artifact_path")
 		delete(out, "body_hash")
@@ -350,17 +468,26 @@ func compactChatResearchResult(name, raw string) string {
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
-		return truncateChatText(raw, 3500)
+		return truncateChatText(raw, 2600)
 	}
 	serialized := string(b)
-	if len([]rune(serialized)) > 3500 {
+	if len([]rune(serialized)) > 2600 {
 		bounded, _ := json.Marshal(map[string]string{
 			"status": "truncated",
-			"result": truncateChatText(serialized, 2200),
+			"result": truncateChatText(serialized, 1800),
 		})
 		return string(bounded)
 	}
 	return serialized
+}
+
+func normalizeResearchURL(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimRight(s, "/")
+	if i := strings.IndexByte(s, '#'); i >= 0 {
+		s = s[:i]
+	}
+	return s
 }
 
 func truncateChatText(text string, maxChars int) string {
@@ -368,7 +495,12 @@ func truncateChatText(text string, maxChars int) string {
 	if len(runes) <= maxChars {
 		return text
 	}
-	return string(runes[:maxChars]) + "… [truncated]"
+	const suffix = "… [truncated]"
+	suffixRunes := len([]rune(suffix))
+	if maxChars <= suffixRunes {
+		return string(runes[:maxChars])
+	}
+	return string(runes[:maxChars-suffixRunes]) + suffix
 }
 
 // clearConversation resets chat history and active session state (/new, /clear).
@@ -486,6 +618,30 @@ func (a *App) showCost() {
 		fmt.Sprintf("%d", totalIn+totalOut),
 	})
 	a.ui.RenderTable([]string{"Role", "Calls", "Prompt Tokens", "Completion Tokens", "Total Tokens"}, rows)
+
+	samples, rateEvents := a.usageSamples()
+	if len(samples) == 0 {
+		return
+	}
+	var recent [][]string
+	var in, out int
+	for _, s := range samples {
+		in += s.PromptTokens
+		out += s.GenTokens
+	}
+	recent = append(recent, []string{
+		"recent attempts", fmt.Sprintf("%d", len(samples)), fmt.Sprintf("%d", in), fmt.Sprintf("%d", out),
+		fmt.Sprintf("%d rate-limit", rateEvents),
+	})
+	byOp := map[string]int{}
+	for _, s := range samples {
+		op := cmp.Or(s.Operation, "unspecified")
+		byOp[op] += s.TotalTokens
+	}
+	for op, tokens := range byOp {
+		recent = append(recent, []string{"operation: " + op, "", "", "", fmt.Sprintf("%d tokens", tokens)})
+	}
+	a.ui.RenderTable([]string{"Sample", "Attempts", "Input", "Output", "Notes"}, recent)
 }
 
 // copyLastAnswer copies the last assistant response to the system clipboard (/copy).

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"caesar-osm/modules/blackboard"
 	"caesar-osm/modules/evidence"
@@ -136,12 +137,33 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		msgs = e.withRenderedContext(msgs)
 		var rep model.Reply
 		var err error
-		toolSchemaRetries := 0
+		toolSchemaRetries, compactRetries := 0, 0
 		for {
 			rep, err = e.Model.Chat(ctx, msgs, schema, p)
-			if err != nil && ctx.Err() == nil && overflowRE.MatchString(err.Error()) {
-				msgs, lastTotal, since = e.compact(msgs, false), 0, 0
-				rep, err = e.Model.Chat(ctx, msgs, schema, p)
+			if err != nil && ctx.Err() == nil {
+				limit, _, _, wait, hasLimit := model.RateLimitDetails(err)
+				if hasLimit {
+					e.SetRateLimit(limit, wait)
+					p = e.params()
+				}
+				if (overflowRE.MatchString(err.Error()) || hasLimit) && compactRetries < 2 {
+					compactRetries++
+					msgs, lastTotal, since = e.compact(msgs, false), 0, 0
+					msgs = e.withRenderedContext(msgs)
+					// Honor the provider's stated window (bounded to 60s) so the
+					// per-minute budget resets before continuing the investigation.
+					if wait > 0 && wait <= time.Minute {
+						e.note("[agent] provider rate limit; waiting %s for the window, then continuing with reduced context", wait.Round(time.Second))
+						select {
+						case <-time.After(wait):
+						case <-ctx.Done():
+							return msgs, "", "killed", nil
+						}
+					} else {
+						e.note("[agent] prompt exceeded provider token budget; compacting context and retrying")
+					}
+					continue
+				}
 			}
 			if err != nil && ctx.Err() == nil && toolSchemaRetries == 0 && rejectedUnknownTool(err) {
 				toolSchemaRetries++

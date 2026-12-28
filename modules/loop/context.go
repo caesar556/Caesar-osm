@@ -228,13 +228,21 @@ func (e *Engine) EffectiveContextBudget() ContextBudget {
 		return DefaultContextBudget(clearAt, replyRoom)
 	}
 	ctxTokens := e.Cfg.Ctx
-	if e != nil && e.Gateway != nil {
+	if e.Gateway != nil {
 		if p := e.Gateway.For(model.RoleExecutor); p != nil {
 			if c := p.Capabilities().ContextTokens; c > 0 {
 				if ctxTokens <= 0 || c < ctxTokens {
 					ctxTokens = c
 				}
 			}
+		}
+	}
+	if limit, _ := e.rateLimit(); limit > 0 {
+		// A small per-minute TPM budget is tighter than the context window:
+		// keep the rendered state snapshot within the room left for the prompt.
+		room := max(512, limit-max(e.reply(), 256))
+		if ctxTokens <= 0 || room < ctxTokens {
+			ctxTokens = room
 		}
 	}
 	return DefaultContextBudget(ctxTokens, e.Cfg.Reply)

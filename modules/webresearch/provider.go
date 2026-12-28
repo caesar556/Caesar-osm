@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -46,7 +47,7 @@ func (m MultiProvider) Search(ctx context.Context, q Query, limit int) ([]Hit, [
 		}
 		statuses = append(statuses, st)
 		for _, h := range hits {
-			k := strings.TrimSpace(strings.ToLower(h.URL))
+			k := CanonicalHitURL(h.URL)
 			if k == "" || seen[k] {
 				continue
 			}
@@ -68,6 +69,32 @@ func (m MultiProvider) Search(ctx context.Context, q Query, limit int) ([]Hit, [
 		return nil, statuses, nil
 	}
 	return all, statuses, nil
+}
+
+// CanonicalHitURL normalizes equivalent URLs (fragment, trailing slash, tracking
+// parameters, host case) so duplicate results are not forwarded to the model.
+// The original hit URL is preserved for evidence provenance.
+func CanonicalHitURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return strings.ToLower(strings.TrimRight(s, "/"))
+	}
+	u.Fragment, u.RawFragment = "", ""
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	q := u.Query()
+	for k := range q {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "utm_") || slices.Contains([]string{"fbclid", "gclid", "ref", "src"}, lk) {
+			q.Del(k)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func httpGetJSON(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, out any) (int, error) {

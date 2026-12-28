@@ -2,14 +2,15 @@ package model
 
 import (
 	"net/http"
+	"time"
 )
 
 type Msg struct {
-	Role       string `json:"role"`
-	Content    string `json:"content"`
-	Reasoning  string `json:"reasoning_content,omitempty"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Reasoning  string     `json:"reasoning_content,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
 }
 
 type ToolCall struct {
@@ -25,6 +26,7 @@ type Params struct {
 	Temperature, TopP float64
 	TopK, MaxTokens   int
 	Effort            string // off|low|medium|high|xhigh; "" = high
+	Operation         string // optional label for token observability (e.g. "chat_research")
 }
 
 type Reply struct {
@@ -44,6 +46,27 @@ type Client struct {
 	Stream func(think bool, text string)
 	Busy   func(why string) // a busy server is asked again later: tells the user why nothing moves; nil = silent
 	Mask   []string         // secrets (the configured API keys) masked out of what a hosted API is sent
+	// MaxRetries bounds busy/rate-limit retries per request (0 = DefaultMaxRetries).
+	MaxRetries int
+	// OnUsage, when set, receives one sanitized record per provider request attempt.
+	OnUsage func(UsageRecord)
+}
+
+// UsageRecord records one provider request attempt without credentials or prompt contents.
+type UsageRecord struct {
+	Model          string
+	Operation      string
+	PromptTokens   int
+	GenTokens      int
+	TotalTokens    int
+	Estimated      bool // true when the provider did not report usage
+	Duration       time.Duration
+	Retries        int // retry index of this attempt (0 = first)
+	RateLimited    bool
+	RateLimitLimit int           // provider TPM/RPM limit when reported (0 = unknown)
+	RetryAfter     time.Duration // provider-stated wait when reported
+	Status         int
+	Error          string // short category (e.g. "http_413"), never a raw provider body
 }
 
 type usage struct {

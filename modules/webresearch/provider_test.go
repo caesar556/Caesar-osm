@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestGoogleCSEProvider_NotConfigured(t *testing.T) {
@@ -77,5 +78,32 @@ func TestMultiProvider_DedupesAndCollectsStatus(t *testing.T) {
 	}
 	if !statuses[1].OK {
 		t.Fatalf("nvd should succeed: %+v", statuses[1])
+	}
+}
+
+type duplicateProvider struct{}
+
+func (duplicateProvider) Name() string        { return "dup" }
+func (duplicateProvider) Supports(Query) bool { return true }
+func (duplicateProvider) Search(_ context.Context, q Query, _ int) ([]Hit, error) {
+	return []Hit{
+		{URL: "https://Example.com/docs/a#top", Title: "A", DiscoveredAt: time.Now()},
+		{URL: "https://example.com/docs/a/", Title: "A duplicate", DiscoveredAt: time.Now()},
+		{URL: "https://example.com/docs/a/?utm_source=test", Title: "A tracked duplicate", DiscoveredAt: time.Now()},
+		{URL: "https://example.com/docs/b", Title: "B", DiscoveredAt: time.Now()},
+	}, nil
+}
+
+func TestMultiProviderCanonicalURLDedup(t *testing.T) {
+	mp := MultiProvider{Providers: []SearchProvider{duplicateProvider{}}}
+	hits, _, err := mp.Search(context.Background(), Query{ID: "q1", Text: "waf bypass"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 canonical results, got %d: %+v", len(hits), hits)
+	}
+	if hits[0].URL != "https://Example.com/docs/a#top" {
+		t.Fatalf("original URL must be preserved for provenance: %q", hits[0].URL)
 	}
 }

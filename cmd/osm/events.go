@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ const (
 	EvUser        EventKind = "user"
 	EvBusy        EventKind = "busy"
 	EvPhase       EventKind = "phase"
+	EvActivity    EventKind = "activity"
 	EvDone        EventKind = "done"
 )
 
@@ -196,6 +198,7 @@ func (b *EventBus) LoopLogger() func(loop.Event) {
 				Sub:    ev.Sub,
 			})
 		case "answer":
+			b.EmitCritical(UIEvent{Kind: EvActivity, Text: "Preparing response..."})
 			b.EmitCritical(UIEvent{
 				Kind: EvAnswer,
 				Text: ev.Text,
@@ -274,6 +277,7 @@ func (b *EventBus) LiveToolFactory() func(c tools.Call) io.WriteCloser {
 	return func(c tools.Call) io.WriteCloser {
 		execID := b.NextExecID()
 		b.pushExecID(c.Name, c.Args, execID)
+		b.EmitCritical(UIEvent{Kind: EvActivity, Text: toolActivity(c.Name)})
 		b.EmitCritical(UIEvent{
 			Kind:   EvToolStart,
 			ExecID: execID,
@@ -286,6 +290,17 @@ func (b *EventBus) LiveToolFactory() func(c tools.Call) io.WriteCloser {
 			tool:      c.Name,
 			lastFlush: time.Now(),
 		}
+	}
+}
+
+func toolActivity(name string) string {
+	switch name {
+	case "web_search", "web_research", "web_intel":
+		return "Searching the web..."
+	case "web_open":
+		return "Reading public sources..."
+	default:
+		return "Running " + strings.ToLower(name) + "..."
 	}
 }
 

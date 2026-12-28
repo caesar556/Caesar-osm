@@ -211,7 +211,7 @@ func (t *Tools) webResearch(ctx context.Context, question, technology, version, 
 		})
 		allStatuses = append(allStatuses, statuses...)
 		for _, h := range hits {
-			k := strings.ToLower(strings.TrimSpace(h.URL))
+			k := webresearch.CanonicalHitURL(h.URL)
 			if k == "" || seenURL[k] {
 				continue
 			}

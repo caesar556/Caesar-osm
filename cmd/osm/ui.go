@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -109,6 +111,20 @@ func defaultTheme() Theme {
 	}
 }
 
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+const spinnerInterval = 120 * time.Millisecond
+
+// activityState owns one compact single-line loading indicator.
+type activityState struct {
+	text   string
+	frame  int
+	active bool
+	tty    bool
+	stop   chan struct{}
+	done   chan struct{}
+}
+
 // UI is the thread-safe CLI presentation layer (normal CLI, not a full-screen TUI).
 type UI struct {
 	mu            sync.Mutex
@@ -120,6 +136,117 @@ type UI struct {
 	thinking      bool            // true when a transient thinking indicator is active
 	streamedExecs map[string]bool // execIDs that already printed live EvToolChunk lines
 	streamBuf     strings.Builder // accumulates streamed LLM tokens to avoid duplicate EvAnswer prints
+	activity      *activityState
+}
+
+func (u *UI) isTTY() bool {
+	f, ok := u.out.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// StartActivity begins (or retitles) a compact single-line spinner. Non-TTY output
+// stays clean: no transient frames are printed into piped output.
+func (u *UI) StartActivity(text string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.startActivityLocked(text)
+}
+
+func (u *UI) startActivityLocked(text string) {
+	if u.activity != nil && u.activity.active {
+		u.activity.text = text
+		u.activity.frame = 0
+		if u.activity.tty {
+			u.drawActivityLocked(u.activity)
+		}
+		return
+	}
+	st := &activityState{text: text, active: true, tty: u.isTTY()}
+	u.activity = st
+	if !st.tty {
+		return
+	}
+	st.stop, st.done = make(chan struct{}), make(chan struct{})
+	u.drawActivityLocked(st)
+	go func() {
+		defer close(st.done)
+		ticker := time.NewTicker(spinnerInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-st.stop:
+				return
+			case <-ticker.C:
+				u.mu.Lock()
+				if u.activity == st && st.active {
+					st.frame = (st.frame + 1) % len(spinnerFrames)
+					u.drawActivityLocked(st)
+				}
+				u.mu.Unlock()
+			}
+		}
+	}()
+}
+
+func (u *UI) drawActivityLocked(st *activityState) {
+	fmt.Fprintf(u.out, "\r\x1b[2K%s %s", spinnerFrames[st.frame%len(spinnerFrames)], st.text)
+}
+
+// SetActivity updates the short description without creating extra loading lines.
+func (u *UI) SetActivity(text string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.setActivityLocked(text)
+}
+
+func (u *UI) setActivityLocked(text string) {
+	if u.activity == nil || !u.activity.active {
+		u.startActivityLocked(text)
+		return
+	}
+	u.activity.text = text
+	u.activity.frame = 0
+	if u.activity.tty {
+		u.drawActivityLocked(u.activity)
+	}
+}
+
+// StopActivity clears the indicator line and restores a clean prompt boundary.
+// Safe to call repeatedly and safe when no indicator is active.
+func (u *UI) StopActivity() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.stopActivityLocked()
+}
+
+func (u *UI) stopActivityLocked() {
+	st := u.activity
+	if st == nil || !st.active {
+		return
+	}
+	st.active = false
+	if st.tty {
+		fmt.Fprint(u.out, "\r\x1b[2K")
+	}
+	if st.stop != nil {
+		close(st.stop)
+		<-st.done
+	}
+	u.activity = nil
+}
+
+// beginOutputLocked clears a transient indicator line before writing other output;
+// endOutputLocked redraws it on the single current line if still active.
+func (u *UI) beginOutputLocked() {
+	if u.activity != nil && u.activity.active && u.activity.tty {
+		fmt.Fprint(u.out, "\r\x1b[2K")
+	}
+}
+
+func (u *UI) endOutputLocked() {
+	if u.activity != nil && u.activity.active && u.activity.tty && !u.streamed {
+		u.drawActivityLocked(u.activity)
+	}
 }
 
 // NewUI initializes the terminal renderer with Glamour, Lip Gloss, and PTerm.
@@ -152,6 +279,8 @@ func detectWidth() int {
 func (u *UI) Banner(providerName, modelName, approvalMode string, jailOK bool, sessionID, scopeStr string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 
 	title := u.theme.Brand.Render("CAESAR OSM") + " " + u.theme.Subtitle.Render("v"+appVersion+" · Autonomous Security Investigation CLI")
 	jailStatus := u.theme.Success.Render("bubblewrap jail active")
@@ -207,6 +336,12 @@ func (u *UI) RenderMarkdown(src string) string {
 func (u *UI) HandleEvent(ev UIEvent) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if ev.Kind == EvActivity {
+		u.setActivityLocked(ev.Text)
+		return
+	}
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 
 	switch ev.Kind {
 	case EvPhase:
@@ -290,9 +425,15 @@ func (u *UI) HandleEvent(ev UIEvent) {
 			delete(u.streamedExecs, ev.ExecID)
 		}
 		if !alreadyStreamed && ev.Result.Blocked == "" {
-			if preview := formatToolPreview(loop.Clean(ev.Out), 4, max(50, u.width-10)); preview != "" {
+			clean := loop.Clean(ev.Out)
+			if preview := formatToolPreview(ev.Tool, clean, 4, max(50, u.width-10)); preview != "" {
 				for _, line := range strings.Split(preview, "\n") {
 					fmt.Fprintf(u.out, "    %s %s\n", u.theme.StreamPipe.Render("⎿"), u.theme.Dim.Render(line))
+				}
+			}
+			if debugEnabled() && clean != "" {
+				for _, line := range strings.Split(previewOutput(clean, 12, max(120, u.width)), "\n") {
+					fmt.Fprintf(u.out, "    %s %s\n", u.theme.Dim.Render("debug:"), u.theme.Dim.Render(line))
 				}
 			}
 		}
@@ -300,11 +441,12 @@ func (u *UI) HandleEvent(ev UIEvent) {
 	case EvLLMThinking:
 		if !u.streamed && !u.thinking {
 			u.thinking = true
-			fmt.Fprintf(u.out, "%s\n", u.theme.Dim.Render("  ◌ Agent reasoning..."))
+			u.setActivityLocked("OSM is thinking...")
 		}
 
 	case EvLLMToken:
 		u.clearThinkingLocked()
+		u.stopActivityLocked()
 		if !u.streamed {
 			u.streamBuf.Reset()
 			fmt.Fprintf(u.out, "\n%s\n", u.theme.AgentBadge.Render("OSM"))
@@ -315,6 +457,7 @@ func (u *UI) HandleEvent(ev UIEvent) {
 		fmt.Fprint(u.out, clean)
 
 	case EvAnswer:
+		u.stopActivityLocked()
 		wasStreamed := u.streamed
 		streamedText := strings.TrimSpace(u.streamBuf.String())
 		u.endStreamLocked()
@@ -353,12 +496,17 @@ func (u *UI) HandleEvent(ev UIEvent) {
 
 	case EvBusy:
 		u.endStreamLocked()
-		fmt.Fprintf(u.out, "%s %s\n", u.theme.Warning.Render("⏳"), u.theme.Dim.Render(formatBusyMessage(ev.Text, max(50, u.width-6))))
+		msg := formatBusyMessage(ev.Text, max(50, u.width-6))
+		if isRateLimitText(ev.Text) && !strings.HasPrefix(msg, "[") {
+			msg = "[RATE LIMIT] " + msg
+		}
+		fmt.Fprintf(u.out, "%s %s\n", u.theme.Warning.Render("⏳"), u.theme.Dim.Render(msg))
 
 	case EvDone:
+		u.stopActivityLocked()
 		u.endStreamLocked()
 		if ev.Err != nil {
-			fmt.Fprintln(u.out, u.theme.FailPanel.Render(u.theme.Error.Render("Investigation Error: ")+ev.Err.Error()))
+			fmt.Fprintln(u.out, u.theme.FailPanel.Render(u.theme.Error.Render(u.FormatError(ev.Err))))
 		} else if ev.Status != "" {
 			fmt.Fprintf(u.out, "\n%s %s\n", u.theme.AgentBadge.Render("STATUS"), u.theme.Val.Render(ev.Status))
 		}
@@ -377,11 +525,66 @@ func (u *UI) endStreamLocked() {
 	}
 }
 
+// FormatError turns a raw failure into a short, categorized, terminal-facing message.
+// Technical details are preserved only when OSM_DEBUG is enabled.
+func (u *UI) FormatError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var rl *model.RateLimitError
+	if errors.As(err, &rl) {
+		msg := "[RATE LIMIT] Model request temporarily limited."
+		if rl.RetryAfter > 0 {
+			msg += fmt.Sprintf(" Retry after %s.", rl.RetryAfter.Round(time.Second))
+		} else {
+			msg += " Try again shortly."
+		}
+		return debugSuffix(msg, err.Error())
+	}
+	raw := strings.TrimSpace(err.Error())
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "quota exceeded") || strings.Contains(lower, "credit balance"):
+		return debugSuffix("[CONFIG ERROR] Provider quota exhausted. Check billing or API limits.", raw)
+	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "tpm"):
+		return debugSuffix("[RATE LIMIT] Model request temporarily limited. Try again shortly.", raw)
+	case strings.Contains(lower, "search error") || strings.Contains(lower, "search provider") || strings.Contains(lower, "not_configured"):
+		return debugSuffix("[SEARCH ERROR] Search provider is unavailable.", raw)
+	case strings.Contains(lower, "configuration") || strings.Contains(lower, "config ") ||
+		strings.Contains(lower, "provider") && strings.Contains(lower, "not found"):
+		return debugSuffix("[CONFIG ERROR] Check provider configuration.", raw)
+	default:
+		return debugSuffix("[INTERNAL ERROR] Operation failed. Enable debug mode for details.", raw)
+	}
+}
+
+func debugEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("OSM_DEBUG"))
+	return v != "" && v != "0" && !strings.EqualFold(v, "false")
+}
+
+func debugSuffix(short, detail string) string {
+	if !debugEnabled() {
+		return short
+	}
+	clean := strings.TrimSpace(formatBusyMessage(detail, 400))
+	if clean == "" || clean == short {
+		return short
+	}
+	return short + "\n  detail: " + clean
+}
+
+func isRateLimitText(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "tpm")
+}
+
 // ClearScreen clears the terminal viewport when output is a TTY.
 func (u *UI) ClearScreen() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if f, ok := u.out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+	u.stopActivityLocked()
+	if u.isTTY() {
 		fmt.Fprint(u.out, "\x1b[2J\x1b[H")
 	}
 }
@@ -390,6 +593,8 @@ func (u *UI) ClearScreen() {
 func (u *UI) Note(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	u.endStreamLocked()
 	fmt.Fprintf(u.out, "%s %s\n", u.theme.Dim.Render("•"), u.theme.Dim.Render(msg))
 }
@@ -398,6 +603,8 @@ func (u *UI) Note(msg string) {
 func (u *UI) ApprovalPanel(req ApprovalRequest) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	u.endStreamLocked()
 
 	header := u.theme.Warning.Render("APPROVAL REQUIRED")
@@ -424,6 +631,8 @@ func (u *UI) ApprovalPanel(req ApprovalRequest) {
 func (u *UI) Info(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	fmt.Fprintln(u.out, u.theme.Val.Render(msg))
 }
 
@@ -431,13 +640,20 @@ func (u *UI) Info(msg string) {
 func (u *UI) Warn(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	fmt.Fprintln(u.out, u.theme.WarnPanel.Render(u.theme.Warning.Render("⚠ WARNING: ")+msg))
 }
 
-// Err prints an error panel safely.
+// Err prints an error panel safely, stripping raw provider JSON noise.
 func (u *UI) Err(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
+	if strings.Contains(msg, "{") || strings.Contains(msg, "HTTP 429") {
+		msg = formatBusyMessage(msg, max(80, u.width-6))
+	}
 	fmt.Fprintln(u.out, u.theme.FailPanel.Render(u.theme.Error.Render("✗ ERROR: ")+msg))
 }
 
@@ -445,6 +661,8 @@ func (u *UI) Err(msg string) {
 func (u *UI) Success(msg string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	fmt.Fprintln(u.out, u.theme.Success.Render("✓ ")+msg)
 }
 
@@ -452,6 +670,8 @@ func (u *UI) Success(msg string) {
 func (u *UI) PrintMarkdown(md string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	fmt.Fprintln(u.out, u.RenderMarkdown(md))
 }
 
@@ -459,6 +679,8 @@ func (u *UI) PrintMarkdown(md string) {
 func (u *UI) RenderTable(headers []string, rows [][]string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	data := make([][]string, 0, len(rows)+1)
 	data = append(data, headers)
 	data = append(data, rows...)
@@ -475,6 +697,9 @@ func (u *UI) RenderTable(headers []string, rows [][]string) {
 // PrintInvestigationState displays a structured summary of the blackboard state.
 func (u *UI) PrintInvestigationState(sessionID string, snap blackboard.Snapshot, usage map[string]model.RoleUsage) {
 	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.beginOutputLocked()
+	defer u.endOutputLocked()
 	var lines []string
 	lines = append(lines, u.theme.Accent.Render("Investigation State"))
 	lines = append(lines, u.theme.Key.Render("Session")+u.theme.Val.Render(sessionID))
@@ -494,7 +719,6 @@ func (u *UI) PrintInvestigationState(sessionID string, snap blackboard.Snapshot,
 	}
 	panel := u.theme.Panel.Render(strings.Join(lines, "\n"))
 	fmt.Fprintln(u.out, panel)
-	u.mu.Unlock()
 
 	if len(snap.Findings) > 0 {
 		rows := make([][]string, 0, len(snap.Findings))
@@ -537,6 +761,9 @@ func (u *UI) PrintProviders(cfg config.Config) {
 }
 
 func compactToolArgs(tool, raw string, maxLen int) string {
+	if strings.HasPrefix(tool, "web_") {
+		return compactWebToolArgs(tool, raw, maxLen)
+	}
 	var m map[string]any
 	if json.Unmarshal([]byte(raw), &m) == nil && len(m) > 0 {
 		if cmd, ok := m["command"].(string); ok && cmd != "" {
@@ -553,10 +780,43 @@ func compactToolArgs(tool, raw string, maxLen int) string {
 	return truncateRunes(strings.ReplaceAll(raw, "\n", " "), maxLen)
 }
 
-func formatToolPreview(s string, maxLines, maxWidth int) string {
+func compactWebToolArgs(tool, raw string, maxLen int) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
+		return truncateRunes(strings.ReplaceAll(raw, "\n", " "), maxLen)
+	}
+	str := func(k string) string {
+		v, _ := m[k].(string)
+		return strings.TrimSpace(v)
+	}
+	switch tool {
+	case "web_search":
+		if q := str("query"); q != "" {
+			return fmt.Sprintf("Searching for %q", truncateRunes(q, max(20, maxLen-16)))
+		}
+	case "web_open":
+		if u := str("url"); u != "" {
+			return "Reading " + truncateRunes(u, max(20, maxLen-8))
+		}
+	case "web_research":
+		for _, k := range []string{"question", "technology", "gap"} {
+			if v := str(k); v != "" {
+				return "Researching " + truncateRunes(v, max(20, maxLen-12))
+			}
+		}
+	case "web_intel":
+		return "Reading stored research"
+	}
+	return truncateRunes(strings.ReplaceAll(raw, "\n", " "), maxLen)
+}
+
+func formatToolPreview(tool, s string, maxLines, maxWidth int) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
+	}
+	if strings.HasPrefix(tool, "web_") {
+		return formatWebToolPreview(s, maxWidth)
 	}
 	// If tool returned a JSON envelope (e.g. os_exec), extract human-readable fields.
 	if strings.HasPrefix(s, "{") {
@@ -574,6 +834,77 @@ func formatToolPreview(s string, maxLines, maxWidth int) string {
 		}
 	}
 	return previewOutput(s, maxLines, maxWidth)
+}
+
+// formatWebToolPreview shows a short, human-readable research summary instead of
+// dumping raw JSON search payloads into normal terminal output.
+func formatWebToolPreview(s string, maxWidth int) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) != nil || m == nil {
+		return ""
+	}
+	if m["status"] == "truncated" {
+		return "Result truncated; enable debug mode for details."
+	}
+	str := func(k string) string {
+		v, _ := m[k].(string)
+		return strings.TrimSpace(v)
+	}
+	count := func(k string) int {
+		switch v := m[k].(type) {
+		case float64:
+			return int(v)
+		case []any:
+			return len(v)
+		}
+		return 0
+	}
+	var lines []string
+	if err := str("error"); err != "" {
+		return "Failed: " + truncateRunes(err, maxWidth)
+	}
+	status := str("status")
+	switch {
+	case strings.Contains(s, `"hits"`):
+		hits, _ := m["hits"].([]any)
+		if status == "no_results" || len(hits) == 0 {
+			lines = append(lines, "Completed (no results)")
+		} else {
+			lines = append(lines, fmt.Sprintf("Completed (%d results)", len(hits)))
+			for i, item := range hits {
+				if i >= 2 {
+					break
+				}
+				hit, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				title, _ := hit["title"].(string)
+				url, _ := hit["url"].(string)
+				entry := cmp.Or(strings.TrimSpace(title), truncateRunes(url, maxWidth-8))
+				if url != "" {
+					entry += " — " + url
+				}
+				lines = append(lines, "  "+truncateRunes(entry, maxWidth))
+			}
+		}
+	case strings.Contains(s, `"opened_docs"`):
+		lines = append(lines, fmt.Sprintf("Completed (%d hits, %d sources)", count("hits_count"), count("opened_docs")))
+	case strings.Contains(s, `"extracted_text"`):
+		title := str("title")
+		if title == "" {
+			title = str("url")
+		}
+		lines = append(lines, "Completed ("+truncateRunes(title, maxWidth-12)+")")
+	case strings.Contains(s, `"findings"`):
+		lines = append(lines, fmt.Sprintf("Completed (%d findings, %d documents)", count("findings"), count("documents")))
+	default:
+		return ""
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatBusyMessage(raw string, maxWidth int) string {
@@ -603,6 +934,9 @@ func formatBusyMessage(raw string, maxWidth int) string {
 		if msg != "" {
 			if cut := strings.Index(msg, " Need more tokens?"); cut > 0 {
 				msg = msg[:cut]
+			}
+			if idx := strings.Index(strings.ToLower(msg), "please try again in "); idx > 0 {
+				msg = strings.TrimSpace(msg[:idx])
 			}
 			msg = stripOrgTierNoise(msg)
 			if prefix != "" {
