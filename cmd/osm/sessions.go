@@ -104,7 +104,9 @@ func ListSessions(runsDir string) ([]SessionSummary, error) {
 }
 
 // CreateSession validates scope, creates a run directory, and initializes Blackboard + AuditLog.
-func CreateSession(runsDir, task, scopeStr string, assets []string) (id, dir string, st *blackboard.State, al *audit.Log, pol *scope.Policy, err error) {
+func CreateSession(
+	runsDir, task, scopeStr string, assets []string,
+) (id, dir string, st *blackboard.State, al *audit.Log, pol *scope.Policy, err error) {
 	pol, err = scope.ParsePolicy(scopeStr, scope.SourceInvestigation)
 	if err != nil {
 		return "", "", nil, nil, nil, fmt.Errorf("invalid scope %q: %w", scopeStr, err)
@@ -134,7 +136,9 @@ func CreateSession(runsDir, task, scopeStr string, assets []string) (id, dir str
 }
 
 // OpenSession loads an existing Blackboard state.json and opens its AuditLog and scope.Policy.
-func OpenSession(runsDir, idOrPath string) (id, dir string, st *blackboard.State, al *audit.Log, pol *scope.Policy, err error) {
+func OpenSession(
+	runsDir, idOrPath string,
+) (id, dir string, st *blackboard.State, al *audit.Log, pol *scope.Policy, err error) {
 	sp := idOrPath
 	if !strings.HasSuffix(sp, ".json") {
 		dir = filepath.Join(runsDir, idOrPath)
@@ -234,12 +238,26 @@ func ExtractTargetsFromPrompt(prompt string) (scopeList string, assets []string)
 	for _, d := range domainTokenRE.FindAllString(prompt, -1) {
 		// Ignore common file extensions mistaken for domains.
 		lower := strings.ToLower(d)
-		if strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".md") ||
-			strings.HasSuffix(lower, ".go") || strings.HasSuffix(lower, ".sh") ||
-			strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".py") {
+		if isCommonNonTargetSuffix(lower) {
 			continue
 		}
 		add(d)
 	}
 	return strings.Join(assets, ","), assets
+}
+
+// isCommonNonTargetSuffix filters tech/product names and file extensions that
+// look like domains (e.g. "Next.js", "notes.md", "app.go").
+func isCommonNonTargetSuffix(lower string) bool {
+	for _, s := range []string{
+		".json", ".md", ".go", ".sh", ".txt", ".py", ".js", ".jsx", ".ts", ".tsx",
+		".css", ".html", ".htm", ".xml", ".yaml", ".yml", ".toml", ".pdf", ".zip",
+		".tar", ".gz", ".exe", ".dll", ".so", ".env", ".conf", ".cfg", ".ini",
+		".sql", ".jar", ".war", ".log", ".rb", ".c", ".h",
+	} {
+		if strings.HasSuffix(lower, s) {
+			return true
+		}
+	}
+	return false
 }

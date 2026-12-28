@@ -156,3 +156,59 @@ func TestRateLimitRespectsConfigurableMaxRetries(t *testing.T) {
 		t.Fatalf("expected 3 attempts with MaxRetries=2, got %d, err=%v", attempts, err)
 	}
 }
+
+func TestNonStreamReplyReadsReasoningField(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","reasoning":"CVE-2025-29927 middleware bypass analysis"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":9}}`))
+	}))
+	defer srv.Close()
+	rep, err := (&Client{URL: srv.URL, Key: "sk-test", Model: "groq-model"}).Chat(
+		context.Background(), []Msg{{Role: "user", Content: "x"}}, nil, Params{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Msg.Reasoning != "CVE-2025-29927 middleware bypass analysis" || rep.Msg.Content != "" {
+		t.Fatalf("reasoning field not captured: %+v", rep.Msg)
+	}
+}
+
+func TestParseRateLimitKinds(t *testing.T) {
+	tpm := parseRateLimit([]byte(groqTPM429), "")
+	if tpm.kind != "tpm" {
+		t.Fatalf("TPM body kind = %q", tpm.kind)
+	}
+	rpm := parseRateLimit([]byte(`{"error":{"message":"Rate limit reached on requests per minute (RPM): Limit 3, Used 3, Requested 1."}}`), "")
+	if rpm.kind != "rpm" {
+		t.Fatalf("RPM body kind = %q", rpm.kind)
+	}
+}
+
+func TestRateWaitBudgetFromEnv(t *testing.T) {
+	if got := RateWaitBudget(); got != 5*time.Minute {
+		t.Fatalf("default budget = %s", got)
+	}
+	t.Setenv("OSM_CHAT_RATE_WAIT_SECONDS", "45")
+	if got := RateWaitBudget(); got != 45*time.Second {
+		t.Fatalf("chat-env budget = %s", got)
+	}
+	t.Setenv("OSM_RATE_WAIT_SECONDS", "90")
+	if got := RateWaitBudget(); got != 90*time.Second {
+		t.Fatalf("shared-env budget = %s", got)
+	}
+}
+
+func TestIsRateLimitText(t *testing.T) {
+	for _, s := range []string{
+		"model server: HTTP 429: no",
+		"Rate limit reached for tokens per minute",
+		"requests per minute (RPM): Limit 3",
+	} {
+		if !IsRateLimitText(s) {
+			t.Fatalf("%q should read as a rate limit", s)
+		}
+	}
+	if IsRateLimitText("model server: HTTP 500: boom") {
+		t.Fatal("a 500 must not read as a rate limit")
+	}
+}

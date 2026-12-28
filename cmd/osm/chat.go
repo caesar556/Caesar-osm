@@ -1,6 +1,8 @@
 package main
 
 import (
+	"caesar-osm/modules/model"
+	"caesar-osm/modules/tools"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,13 +10,8 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"time"
-
-	"caesar-osm/modules/model"
-	"caesar-osm/modules/tools"
 )
 
 const conversationalSystemPrompt = `You are Caesar OSM, an autonomous security investigation assistant and knowledgeable security partner.
@@ -189,14 +186,19 @@ const maxChatContextMessages = 12
 
 // defaultChatRateLimitWait bounds total time spent waiting for provider
 // per-minute windows within one conversational turn. Override with
-// OSM_CHAT_RATE_WAIT_SECONDS (0/unset = default).
+// OSM_RATE_WAIT_SECONDS or OSM_CHAT_RATE_WAIT_SECONDS (0/unset = default).
 const defaultChatRateLimitWait = 5 * time.Minute
 
 func chatRateLimitWait() time.Duration {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("OSM_CHAT_RATE_WAIT_SECONDS"))); err == nil && n > 0 {
-		return time.Duration(n) * time.Second
-	}
-	return defaultChatRateLimitWait
+	return model.RateWaitBudget()
+}
+
+// chatRateWaitAttempts bounds how many consecutive rate-limited requests one
+// turn may wait through, so a bigger patience budget also buys more attempts
+// instead of stopping at the old fixed count while budget remains.
+func chatRateWaitAttempts(budget time.Duration) int {
+	n := 8 + int(budget/time.Minute)
+	return min(n, 120)
 }
 
 // boundedChatMessages builds a compact, tool-call-safe copy of msgs for one model
@@ -229,15 +231,119 @@ func boundedChatMessages(msgs []model.Msg) []model.Msg {
 	return append(system, out[start:]...)
 }
 
+// chatChars estimates the tokens a message slice will cost the provider.
+func chatChars(msgs []model.Msg) int {
+	n := 0
+	for _, m := range msgs {
+		n += len(m.Content) + len(m.Reasoning)
+		for _, c := range m.ToolCalls {
+			n += len(c.Function.Arguments)
+		}
+	}
+	return n
+}
+
+// trimChatUnderTPM drops older turns and shortens tool results (a copy; the
+// stored conversation is untouched) until the forwarded prompt plus the reply
+// allowance fits a provider's per-minute token budget.
+func trimChatUnderTPM(msgs []model.Msg, limit, maxTokens int) []model.Msg {
+	budget := max(limit-maxTokens-64, 200)
+	out := append([]model.Msg(nil), msgs...)
+	for chatChars(out)/4 > budget {
+		drop := -1
+		for i := 1; i < len(out)-1; i++ { // keep the system head and the newest turn
+			if out[i].Role != "system" && out[i].Role != "user" {
+				drop = i
+				break
+			}
+		}
+		if drop < 0 { // nothing but questions left: drop the oldest one, never the last message
+			for i := 1; i < len(out)-1; i++ {
+				if out[i].Role == "user" {
+					drop = i
+					break
+				}
+			}
+		}
+		if drop < 0 {
+			break
+		}
+		out = append(out[:drop:drop], out[drop+1:]...)
+	}
+	for chatChars(out)/4 > budget {
+		shortened := false
+		for i := len(out) - 1; i >= 0; i-- {
+			if out[i].Role == "tool" && len(out[i].Content) > 400 {
+				out[i].Content = truncateChatText(out[i].Content, 400)
+				shortened = true
+			}
+		}
+		if !shortened {
+			break
+		}
+	}
+	return out
+}
+
+// chatAskMessages bounds and, when the provider has reported a small TPM limit,
+// trims the forwarded context for one request. The tool schemas travel with the
+// request and are billed as prompt tokens, so they are reserved from the budget.
+func (a *App) chatAskMessages(msgs []model.Msg, maxTokens int, schema json.RawMessage) []model.Msg {
+	ask := boundedChatMessages(msgs)
+	if limit, kind := a.lastRateLimit(); limit > 0 && kind != "rpm" {
+		if n := len(schema); n > 0 {
+			limit -= n / 4
+		}
+		ask = trimChatUnderTPM(ask, limit, maxTokens)
+	}
+	return ask
+}
+
+// chatOverflowText reports prompt-overflow, cut-stream, or dropped-tool-schema
+// errors that are worth one reduced retry instead of a terminal failure.
+func chatOverflowText(s string) bool {
+	lower := strings.ToLower(s)
+	for _, marker := range []string{"413", "request too large", "context length", "context size", "too long", "too many tokens", "stream ended before", "called a tool", "tool choice"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// chatUserQuestion returns the conversation's standing user question, so
+// retries and nudges can restate it even after tool rounds bury it.
+func chatUserQuestion(msgs []model.Msg) string {
+	for _, m := range msgs {
+		if m.Role == "user" && strings.TrimSpace(m.Content) != "" && !strings.HasPrefix(m.Content, "[osm]") {
+			return strings.TrimSpace(m.Content)
+		}
+	}
+	return ""
+}
+
 // completeChat attaches only read-only public research tools to conversational turns.
 // It does not expose shell, target, or exploit tools in free-form chat.
-func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []model.Msg, params model.Params, bus *EventBus) ([]model.Msg, string, error) {
+func (a *App) completeChat(
+	ctx context.Context, provider model.Provider, msgs []model.Msg,
+	params model.Params, bus *EventBus,
+) ([]model.Msg, string, error) {
 	if provider == nil {
 		return msgs, "", fmt.Errorf("model provider is unavailable")
 	}
-	// Leave room for prompt and tool results under hosted-provider TPM caps.
-	if params.MaxTokens <= 0 || params.MaxTokens > 512 {
+	// Providers state their budgets only through rate-limit responses; until one
+	// does, the full configured completion allowance goes out (chatAskMessages
+	// trims context, and the cap below shrinks it, once a TPM limit is learned).
+	if params.MaxTokens <= 0 {
 		params.MaxTokens = 512
+	}
+	fullBudget := params.MaxTokens
+	applyTPMCap := func() {
+		if limit, kind := a.lastRateLimit(); kind != "rpm" && limit > 0 {
+			params.MaxTokens = max(128, min(fullBudget, limit/2))
+			return
+		}
+		params.MaxTokens = fullBudget
 	}
 	params.Operation = "chat_research"
 	for i := range msgs {
@@ -270,30 +376,40 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 	}
 
 	toolCalls := 0
+	emptyReplies, overflowRetries := 0, 0
+	question := chatUserQuestion(msgs)
 	seenCalls := map[string]string{} // name + args -> compacted result, prevents duplicate work
 	seenResults := map[string]bool{} // identical compacted payloads seen in this operation
 	rateWaited := time.Duration(0)
 	rateBudget := chatRateLimitWait()
-	for turn := 0; turn < 14; turn++ {
+	rateAttempts := chatRateWaitAttempts(rateBudget)
+	for turn := 0; turn < 10; turn++ {
 		if turn == 0 {
 			bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "OSM is thinking..."})
 		} else {
 			bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Preparing response..."})
 		}
-		rep, err := provider.Complete(ctx, boundedChatMessages(msgs), schema, params)
+		applyTPMCap()
+		rep, err := provider.Complete(ctx, a.chatAskMessages(msgs, params.MaxTokens, schema), schema, params)
 		// Wait out provider per-minute windows and continue the same operation
 		// instead of cutting the user's work off after a few short retries.
+		// Short Retry-After values (1-5s) are backed off exponentially so we do
+		// not hammer an RPM-limited provider between windows.
+		consecutiveLimits, backoff := 0, 3*time.Second
 		for err != nil && ctx.Err() == nil {
-			_, _, _, wait, hasLimit := model.RateLimitDetails(err)
+			_, _, _, providerWait, hasLimit := model.RateLimitDetails(err)
 			if !hasLimit && !isRateLimitText(err.Error()) {
 				break
 			}
-			if wait < 0 {
-				wait = 3 * time.Second
+			consecutiveLimits++
+			if consecutiveLimits > rateAttempts {
+				return msgs, "", err
 			}
-			if wait > 30*time.Second {
-				wait = 30 * time.Second
+			wait := max(providerWait, backoff)
+			if wait > 60*time.Second {
+				wait = 60 * time.Second
 			}
+			backoff = min(backoff*2, 60*time.Second)
 			if rateWaited+wait > rateBudget {
 				var rl *model.RateLimitError
 				if errors.As(err, &rl) {
@@ -302,22 +418,71 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 				return msgs, "", &model.RateLimitError{RetryAfter: wait, Cause: err}
 			}
 			rateWaited += wait
-			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: fmt.Sprintf("waiting %s for the provider window, then continuing (%s / %s)",
-				wait.Round(time.Second), rateWaited.Round(time.Second), rateBudget.Round(time.Second))})
+			if schema != nil && rateWaited >= rateBudget/2 {
+				// Tool schemas are billed as prompt tokens; past half the patience,
+				// answer from the results already gathered instead of resending them.
+				schema = nil
+				bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Token window is tight: answering from the gathered results."})
+			}
+			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: fmt.Sprintf("waiting %s for the provider window, then continuing (%s / %s, attempt %d)",
+				wait.Round(time.Second), rateWaited.Round(time.Second), rateBudget.Round(time.Second), consecutiveLimits)})
 			select {
 			case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/5+1))):
 			case <-ctx.Done():
 				return msgs, "", err
 			}
-			rep, err = provider.Complete(ctx, boundedChatMessages(msgs), schema, params)
+			applyTPMCap()
+			rep, err = provider.Complete(ctx, a.chatAskMessages(msgs, params.MaxTokens, schema), schema, params)
 		}
 		if err != nil {
+			if chatOverflowText(err.Error()) && overflowRetries < 2 {
+				// A prompt that will not fit (413/oversize), a stream cut short, or a
+				// tool call the provider rejected after schemas were dropped is
+				// recoverable with a smaller, tool-free ask.
+				overflowRetries++
+				limit, kind := a.lastRateLimit()
+				if limit <= 0 || kind == "rpm" {
+					limit = 1500 // a conservative stand-in when the provider named no budget
+				}
+				msgs = trimChatUnderTPM(boundedChatMessages(msgs), limit, params.MaxTokens)
+				schema = nil
+				if strings.Contains(strings.ToLower(err.Error()), "tool") {
+					nudge := "[osm] Tool use is unavailable for this reply. Answer in plain text now, citing the sources already gathered."
+					if question != "" {
+						nudge += "\nThe user's question was: " + question
+					}
+					if len(msgs) == 0 || msgs[len(msgs)-1].Content != nudge {
+						msgs = append(msgs, model.Msg{Role: "user", Content: nudge})
+					}
+				}
+				bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Retrying with a reduced, tool-free prompt."})
+				continue
+			}
 			return msgs, "", err
 		}
 		a.usage.Record("executor", rep)
 		msg := rep.Msg
 		msgs = append(msgs, msg)
 		if len(msg.ToolCalls) == 0 {
+			if strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.Reasoning) != "" {
+				// Reasoning-style providers answer in the reasoning field with an
+				// empty content slot; surface a bounded form of that text.
+				msg.Content = truncateChatText(strings.TrimSpace(msg.Reasoning), 4000)
+			}
+			if strings.TrimSpace(msg.Content) == "" && emptyReplies < 3 {
+				// Small hosted models sometimes return an empty completion once
+				// the request finally fits a tiny TPM window. Ask again, without
+				// tool schemas, instead of ending the turn silently.
+				emptyReplies++
+				schema = nil
+				bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "The reply came back empty; asking again for a plain answer."})
+				nudge := "[osm] Your last reply arrived empty. Answer now in plain text, citing the sources you already gathered."
+				if question != "" {
+					nudge += "\nThe user's question was: " + question
+				}
+				msgs = append(msgs, model.Msg{Role: "user", Content: nudge})
+				continue
+			}
 			return msgs, msg.Content, nil
 		}
 		if researchTools == nil {
@@ -333,7 +498,7 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 			key := call.Function.Name + "\x00" + args
 			if cached, ok := seenCalls[key]; ok {
 				result = tools.Result{Out: cached, Ran: true}
-			} else if toolCalls >= 12 {
+			} else if toolCalls >= 6 {
 				limitReached = true
 				result = tools.Result{Out: "(not run: public research call limit reached)"}
 			} else {
@@ -350,379 +515,20 @@ func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []
 					result.Out = compacted
 				}
 			}
-			bus.EmitCritical(UIEvent{Kind: EvToolDone, ExecID: id, Tool: call.Function.Name, Args: args, Out: result.Out, Result: result})
+			bus.EmitCritical(UIEvent{
+				Kind: EvToolDone, ExecID: id, Tool: call.Function.Name,
+				Args: args, Out: result.Out, Result: result,
+			})
 			msgs = append(msgs, model.Msg{Role: "tool", ToolCallID: call.ID, Content: result.Out})
 		}
 		if limitReached {
-			msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] The public research call limit for this reply has been reached. Summarize the sources and findings already returned."})
+			msgs = append(msgs, model.Msg{
+				Role:    "user",
+				Content: "[osm] The public research call limit for this reply has been reached. Summarize the sources and findings already returned.",
+			})
 			schema = nil
 		}
 		bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Processing search results..."})
 	}
 	return msgs, "", fmt.Errorf("public research tool loop exceeded its reply limit")
-}
-
-func compactChatResearchArgs(name, raw string) string {
-	var args map[string]any
-	if err := json.Unmarshal([]byte(raw), &args); err != nil || args == nil {
-		return raw
-	}
-	switch name {
-	case "web_search":
-		args["limit"] = 3
-	case "web_research":
-		args["max_queries"], args["max_pages"] = 2, 2
-	}
-	b, err := json.Marshal(args)
-	if err != nil {
-		return raw
-	}
-	return string(b)
-}
-
-func compactChatResearchResult(name, raw string) string {
-	var out map[string]any
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return truncateChatText(raw, 3500)
-	}
-	switch name {
-	case "web_search":
-		if hits, ok := out["hits"].([]any); ok {
-			deduped := make([]any, 0, min(len(hits), 3))
-			seen := map[string]bool{}
-			for _, item := range hits {
-				hit, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				url, _ := hit["url"].(string)
-				key := normalizeResearchURL(url)
-				if key == "" || seen[key] {
-					continue
-				}
-				seen[key] = true
-				clean := map[string]any{"title": hit["title"], "url": url, "provider": hit["provider"]}
-				if snippet, ok := hit["snippet"].(string); ok {
-					clean["snippet"] = truncateChatText(snippet, 180)
-				}
-				deduped = append(deduped, clean)
-				if len(deduped) >= 3 {
-					break
-				}
-			}
-			out["hits"] = deduped
-		}
-		delete(out, "query")
-		delete(out, "note")
-		if out["status"] == "ok" {
-			delete(out, "providers")
-		}
-	case "web_open":
-		delete(out, "artifact_path")
-		delete(out, "body_hash")
-		delete(out, "links")
-		if text, ok := out["extracted_text"].(string); ok {
-			out["extracted_text"] = truncateChatText(text, 2500)
-		}
-		if blocks, ok := out["code_blocks"].([]any); ok {
-			if len(blocks) > 2 {
-				blocks = blocks[:2]
-			}
-			for _, item := range blocks {
-				if block, ok := item.(map[string]any); ok {
-					if text, ok := block["content"].(string); ok {
-						block["content"] = truncateChatText(text, 800)
-					}
-					if text, ok := block["context"].(string); ok {
-						block["context"] = truncateChatText(text, 160)
-					}
-				}
-			}
-			out["code_blocks"] = blocks
-		}
-	case "web_research":
-		delete(out, "correlations")
-		for _, key := range []string{"queries", "documents", "findings", "provider_status", "next_steps"} {
-			if items, ok := out[key].([]any); ok {
-				maxItems := 4
-				if key == "provider_status" {
-					maxItems = 5
-				}
-				if len(items) > maxItems {
-					items = items[:maxItems]
-				}
-				if key == "findings" {
-					for _, item := range items {
-						if finding, ok := item.(map[string]any); ok {
-							delete(finding, "conditions")
-							delete(finding, "affected_ranges")
-							delete(finding, "prerequisites")
-							delete(finding, "exploit_conditions")
-							delete(finding, "references")
-						}
-					}
-				}
-				out[key] = items
-			}
-		}
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return truncateChatText(raw, 2600)
-	}
-	serialized := string(b)
-	if len([]rune(serialized)) > 2600 {
-		bounded, _ := json.Marshal(map[string]string{
-			"status": "truncated",
-			"result": truncateChatText(serialized, 1800),
-		})
-		return string(bounded)
-	}
-	return serialized
-}
-
-func normalizeResearchURL(raw string) string {
-	s := strings.TrimSpace(strings.ToLower(raw))
-	s = strings.TrimRight(s, "/")
-	if i := strings.IndexByte(s, '#'); i >= 0 {
-		s = s[:i]
-	}
-	return s
-}
-
-func truncateChatText(text string, maxChars int) string {
-	runes := []rune(text)
-	if len(runes) <= maxChars {
-		return text
-	}
-	const suffix = "… [truncated]"
-	suffixRunes := len([]rune(suffix))
-	if maxChars <= suffixRunes {
-		return string(runes[:maxChars])
-	}
-	return string(runes[:maxChars-suffixRunes]) + suffix
-}
-
-// clearConversation resets chat history and active session state (/new, /clear).
-func (a *App) clearConversation(clearScreen bool) {
-	if a.running.Load() {
-		a.CancelActive()
-	}
-	a.mu.Lock()
-	if a.audit != nil {
-		_ = a.audit.Close()
-		a.audit = nil
-	}
-	a.sessionID = ""
-	a.sessionDir = ""
-	a.state = nil
-	a.policy = nil
-	a.tools = nil
-	a.engine = nil
-	a.graph = nil
-	a.reconMap = nil
-	a.chatMsgs = nil
-	a.msgs = nil
-	a.pendingScope = ""
-	a.activeGoal = ""
-	a.lastAnswer = ""
-	a.sessionAllowedTools = nil
-	a.mu.Unlock()
-	if clearScreen {
-		a.ui.ClearScreen()
-		a.showBanner()
-	}
-	a.ui.Success("Started a fresh conversation.")
-}
-
-// compactConversation trims intermediate messages to free context space (/compact).
-func (a *App) compactConversation() {
-	a.mu.Lock()
-	before := len(a.chatMsgs)
-	if before <= 3 {
-		a.mu.Unlock()
-		a.ui.Info("Nothing to compact yet.")
-		return
-	}
-	// Keep system prompt + last 4 messages (2 turns).
-	kept := make([]model.Msg, 0, 5)
-	kept = append(kept, a.chatMsgs[0])
-	kept = append(kept, a.chatMsgs[before-4:]...)
-	a.chatMsgs = kept
-	after := len(a.chatMsgs)
-	a.mu.Unlock()
-	a.ui.Success(fmt.Sprintf("Compacted conversation: %d messages -> %d", before, after))
-}
-
-// showContext displays context window budget and estimated message token usage (/context).
-func (a *App) showContext() {
-	a.mu.Lock()
-	msgs := make([]model.Msg, len(a.chatMsgs))
-	copy(msgs, a.chatMsgs)
-	p := a.cfg.Providers[a.cfg.ActiveProvider]
-	eng := a.engine
-	a.mu.Unlock()
-
-	win := p.ContextTokens
-	if win <= 0 {
-		win = 32768
-	}
-	totalChars := 0
-	for _, m := range msgs {
-		totalChars += len(m.Content)
-	}
-	estTokens := totalChars / 4
-
-	var schemaBytes int
-	if eng != nil {
-		var raw json.RawMessage = eng.Schema()
-		schemaBytes = len(raw)
-	}
-
-	rows := [][]string{
-		{"Provider / Model", fmt.Sprintf("%s (%s)", a.cfg.ActiveProvider, cmp.Or(p.Model, "default"))},
-		{"Context Window", fmt.Sprintf("%d tokens", win)},
-		{"Chat Messages", fmt.Sprintf("%d", len(msgs))},
-		{"Estimated Chat Tokens", fmt.Sprintf("~%d tokens (%d chars)", estTokens, totalChars)},
-		{"Tool Schema Size", fmt.Sprintf("%d bytes (~%d tokens)", schemaBytes, schemaBytes/4)},
-	}
-	a.ui.RenderTable([]string{"Context Metric", "Value"}, rows)
-}
-
-// showCost displays token usage and call counts per role (/cost).
-func (a *App) showCost() {
-	snap := a.usage.Snapshot()
-	if len(snap) == 0 {
-		a.ui.Info("No LLM calls recorded in this session yet.")
-		return
-	}
-	var rows [][]string
-	var totalIn, totalOut, totalCalls int
-	for role, ru := range snap {
-		rows = append(rows, []string{
-			role,
-			fmt.Sprintf("%d", ru.Calls),
-			fmt.Sprintf("%d", ru.PromptTokens),
-			fmt.Sprintf("%d", ru.GenTokens),
-			fmt.Sprintf("%d", ru.PromptTokens+ru.GenTokens),
-		})
-		totalIn += ru.PromptTokens
-		totalOut += ru.GenTokens
-		totalCalls += ru.Calls
-	}
-	rows = append(rows, []string{
-		"TOTAL",
-		fmt.Sprintf("%d", totalCalls),
-		fmt.Sprintf("%d", totalIn),
-		fmt.Sprintf("%d", totalOut),
-		fmt.Sprintf("%d", totalIn+totalOut),
-	})
-	a.ui.RenderTable([]string{"Role", "Calls", "Prompt Tokens", "Completion Tokens", "Total Tokens"}, rows)
-
-	samples, rateEvents := a.usageSamples()
-	if len(samples) == 0 {
-		return
-	}
-	var recent [][]string
-	var in, out int
-	for _, s := range samples {
-		in += s.PromptTokens
-		out += s.GenTokens
-	}
-	recent = append(recent, []string{
-		"recent attempts", fmt.Sprintf("%d", len(samples)), fmt.Sprintf("%d", in), fmt.Sprintf("%d", out),
-		fmt.Sprintf("%d rate-limit", rateEvents),
-	})
-	byOp := map[string]int{}
-	for _, s := range samples {
-		op := cmp.Or(s.Operation, "unspecified")
-		byOp[op] += s.TotalTokens
-	}
-	for op, tokens := range byOp {
-		recent = append(recent, []string{"operation: " + op, "", "", "", fmt.Sprintf("%d tokens", tokens)})
-	}
-	a.ui.RenderTable([]string{"Sample", "Attempts", "Input", "Output", "Notes"}, recent)
-}
-
-// copyLastAnswer copies the last assistant response to the system clipboard (/copy).
-func (a *App) copyLastAnswer() {
-	a.mu.Lock()
-	ans := a.lastAnswer
-	a.mu.Unlock()
-	if strings.TrimSpace(ans) == "" {
-		a.ui.Info("No assistant response to copy yet.")
-		return
-	}
-	candidates := [][]string{
-		{"wl-copy"},
-		{"xclip", "-selection", "clipboard"},
-		{"xsel", "--clipboard", "--input"},
-		{"pbcopy"},
-	}
-	for _, c := range candidates {
-		if path, err := exec.LookPath(c[0]); err == nil {
-			cmd := exec.Command(path, c[1:]...)
-			cmd.Stdin = strings.NewReader(ans)
-			if err := cmd.Run(); err == nil {
-				a.ui.Success(fmt.Sprintf("Copied last response (%d chars) to clipboard via %s.", len(ans), c[0]))
-				return
-			}
-		}
-	}
-	a.ui.Warn("No clipboard utility found (tried wl-copy, xclip, xsel, pbcopy).")
-}
-
-// exportConversation exports the chat history and session summary to Markdown (/export).
-func (a *App) exportConversation(file string) {
-	file = cmp.Or(strings.TrimSpace(file), "osm-export-"+time.Now().Format("20060102-150405")+".md")
-
-	a.mu.Lock()
-	msgs := make([]model.Msg, len(a.chatMsgs))
-	copy(msgs, a.chatMsgs)
-	st := a.state
-	id := a.sessionID
-	a.mu.Unlock()
-
-	if len(msgs) == 0 && st == nil {
-		a.ui.Info("Nothing to export yet.")
-		return
-	}
-
-	var b strings.Builder
-	b.WriteString("# Caesar OSM Session Export\n\n")
-	b.WriteString(fmt.Sprintf("- Exported: %s\n", time.Now().Format(time.RFC3339)))
-	if id != "" {
-		b.WriteString(fmt.Sprintf("- Session: `%s`\n", id))
-	}
-	if st != nil {
-		snap := st.Snapshot()
-		b.WriteString(fmt.Sprintf("- Scope: `%s`\n", snap.Scope))
-		b.WriteString(fmt.Sprintf("- Status: `%s` (steps: %d, findings: %d)\n", snap.Status, snap.Steps, len(snap.Findings)))
-	}
-	b.WriteString("\n## Conversation\n\n")
-	for _, m := range msgs {
-		if m.Role == "system" {
-			continue
-		}
-		b.WriteString(fmt.Sprintf("### %s\n\n%s\n\n", strings.ToUpper(m.Role), m.Content))
-	}
-	if st != nil {
-		findings := st.Findings()
-		if len(findings) > 0 {
-			b.WriteString("## Findings\n\n")
-			for _, f := range findings {
-				verdict := "REJECTED"
-				if f.OK {
-					verdict = "ACCEPTED"
-				}
-				b.WriteString(fmt.Sprintf("- **[%s]** %s (proof: `%s`) — %s\n", verdict, f.Claim, f.ExecID, f.Reason))
-			}
-		}
-	}
-
-	if err := os.WriteFile(file, []byte(b.String()), 0o600); err != nil {
-		a.ui.Err("Export failed: " + err.Error())
-		return
-	}
-	a.ui.Success("Exported session to " + file)
 }

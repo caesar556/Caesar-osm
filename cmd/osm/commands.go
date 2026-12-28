@@ -170,7 +170,10 @@ func (a *App) runDoctor(ctx context.Context) {
 	if status, lat, err := a.cfg.TestConnectivity(ctx, pName); err != nil {
 		rows = append(rows, []string{"Provider (" + pName + ")", "FAIL", err.Error()})
 	} else {
-		rows = append(rows, []string{"Provider (" + pName + ")", "OK", fmt.Sprintf("%s (%s)", status, lat.Round(time.Millisecond))})
+		rows = append(rows, []string{
+			"Provider (" + pName + ")", "OK",
+			fmt.Sprintf("%s (%s)", status, lat.Round(time.Millisecond)),
+		})
 	}
 
 	// 4. Skills directory

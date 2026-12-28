@@ -1,0 +1,257 @@
+package main
+
+import (
+	"caesar-osm/modules/attackgraph"
+	"caesar-osm/modules/caido"
+	"caesar-osm/modules/config"
+	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/execution"
+	"caesar-osm/modules/exploitation"
+	"caesar-osm/modules/intel"
+	"caesar-osm/modules/loop"
+	"caesar-osm/modules/recon"
+	"caesar-osm/modules/tools"
+	"cmp"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
+	a.mu.Lock()
+	st := a.state
+	al := a.audit
+	pol := a.policy
+	dir := a.sessionDir
+	id := a.sessionID
+	a.mu.Unlock()
+
+	gw, execCli, execCfg, err := a.cfg.BuildGateway(
+		bus.ModelStreamer(),
+		func(why string) {
+			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: why})
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	execCli.OnUsage = a.recordUsage
+	// loop.Turn handles per-minute waits and context compaction; bound the
+	// client's own retries so the two layers do not wait through the same window twice.
+	execCli.MaxRetries = 1
+
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
+	var reconMap *recon.Map
+	if assets := st.Assets(); len(assets) > 0 {
+		if rm, err := recon.Open(dir, assets[0]); err == nil {
+			reconMap = rm
+		}
+	}
+	journal, err := execution.NewFileJournal(filepath.Join(dir, "execution-journal.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("initialize execution journal: %w", err)
+	}
+
+	rules := a.effectiveRules()
+	accounts := a.effectiveAccounts()
+	var cb tools.Callback
+	if rules.Callback != "" {
+		if strings.Contains(rules.Callback, "://") {
+			cb.URL = rules.Callback
+		} else {
+			cb.Listen = rules.Callback
+		}
+	}
+	if a.caidoCli == nil && a.cfg.Caido.URL != "" {
+		if cli, err := caido.New(caido.Config{
+			URL:     a.cfg.Caido.URL,
+			Token:   a.cfg.Caido.Token,
+			Refresh: a.cfg.Caido.Refresh,
+		}); err == nil {
+			cli.Saved = func(nc caido.Config) {
+				a.cfg.Caido.URL = nc.URL
+				a.cfg.Caido.Token = nc.Token
+				a.cfg.Caido.Refresh = nc.Refresh
+				if a.cfgPath != "" {
+					_ = config.Save(a.cfgPath, a.cfg)
+				}
+			}
+			a.caidoCli = cli
+		}
+	}
+
+	t := &tools.Tools{
+		Box: tools.Box{
+			Dir:  cwd,
+			Home: filepath.Join(dir, "jail-home"),
+			// Keep the host home out of the jailed host view. The active work
+			// directory and per-session jail home are separately bound writable.
+			Hide: []string{
+				home, cwd, filepath.Join(dir, "jail-home"),
+			},
+			Show: pathDirectories(os.Getenv("PATH")),
+			Net:  true,
+			// Network-capable tool calls fail closed inside Box when the scoped
+			// network namespace cannot be started. Never silently use host networking.
+			Policy:  pol,
+			Timeout: 2 * time.Minute,
+		},
+		Plan:              a.planMode,
+		MaxConcurrent:     4,
+		ExecutionObserver: journal,
+		Ask:               a.makeAskFunc(),
+		Watch: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			if al == nil {
+				return ctx, func() {}
+			}
+			return al.Watch(ctx)
+		},
+		Extra: &tools.Extra{
+			Skills:        filepath.Join(cwd, "skills"),
+			Lessons:       filepath.Join(home, ".osm", "lessons"),
+			Memory:        filepath.Join(home, ".osm", "memory.md"),
+			Accounts:      accounts,
+			Look:          true,
+			Headers:       rules.Headers,
+			Rate:          effectiveTargetRequestRate(rules.Rate),
+			Callback:      cb,
+			OneBug:        rules.OneBug,
+			Done:          rules.Done,
+			Caido:         a.caidoCli,
+			Recon:         reconMap,
+			ReconDir:      dir,
+			MCP:           a.cfg.MCP,
+			RunDir:        dir,
+			Investigation: id,
+			WebResearch: tools.WebResearchConfig{
+				GoogleAPIKey:    a.cfg.WebResearch.GoogleAPIKey,
+				GoogleCSEID:     a.cfg.WebResearch.GoogleCSEID,
+				NVDAPIKey:       a.cfg.WebResearch.NVDAPIKey,
+				GitHubToken:     a.cfg.WebResearch.GitHubToken,
+				SearxNGEndpoint: a.cfg.WebResearch.SearxNGEndpoint,
+				MaxResults:      a.cfg.WebResearch.MaxResults,
+				TimeoutSeconds:  a.cfg.WebResearch.TimeoutSeconds,
+			},
+		},
+	}
+	t.BindScopePolicy(pol)
+	if _, err := t.EnableOSEngine(); err != nil {
+		a.ui.Warn("OS execution tools are unavailable: " + err.Error())
+	}
+
+	tier := exploitation.TierAutoSafe
+	switch strings.ToLower(a.cfg.ApprovalMode) {
+	case "ask":
+		tier = exploitation.TierAsk
+	case "yolo":
+		tier = exploitation.TierYolo
+	}
+	t.RegisterExploitation(tools.ExploitationToolConfig{
+		Tier:          tier,
+		Audit:         al,
+		Blackboard:    st,
+		EffectChecker: &tools.HTTPContentEffectChecker{Tools: t, Blackboard: st, Audit: al},
+	})
+
+	if a.intelMgr == nil && home != "" {
+		if mgr, _, ierr := intel.NewManager(
+			filepath.Join(home, ".osm", "intel-memory"),
+			filepath.Join(home, ".osm", "intel-reports"),
+		); ierr == nil {
+			a.intelMgr = mgr
+		}
+	}
+	var domain string
+	if assets := st.Assets(); len(assets) > 0 {
+		domain = assets[0]
+	}
+
+	maxSteps := a.cfg.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 40
+	}
+	ctxTokens := execCfg.ContextTokens
+	if ctxTokens <= 0 {
+		ctxTokens = 32768
+	}
+
+	a.mu.Lock()
+	g := a.graph
+	if g == nil {
+		g = attackgraph.New()
+		a.graph = g
+	}
+	a.tools = t
+	a.reconMap = reconMap
+	effort := cmp.Or(a.effortOverride, execCfg.Effort, "high")
+	a.mu.Unlock()
+
+	cov := coverage.NewMatrix()
+	for _, cell := range st.Coverage() {
+		cov.Upsert(cell)
+	}
+	g.LoadSnapshot(st.Graph())
+	eng := &loop.Engine{
+		Model:          execCli,
+		Gateway:        gw,
+		Sup:            &loop.DefaultSupervisor{BlockRepeats: true},
+		Usage:          a.usage,
+		Tools:          t,
+		State:          st,
+		Audit:          al,
+		Hooks:          a.cfg.Hooks,
+		Intel:          a.intelMgr,
+		Domain:         domain,
+		CoverageMatrix: cov,
+		Graph:          g,
+		ContextBuilder: loop.PriorityContextBuilder{},
+		Cfg: loop.Config{
+			MaxSteps:    maxSteps,
+			Attempts:    investigationAttempts(a.activeCTF),
+			Ctx:         ctxTokens,
+			Effort:      effort,
+			Reply:       execCfg.MaxTokens,
+			NoFlagCheck: !a.activeCTF,
+			Delegate:    true,
+			Reviewer:    loop.ReviewerConfig{Mode: loop.ReviewerModeAll},
+			Log:         bus.LoopLogger(),
+			Live:        bus.LiveToolFactory(),
+			Inbox:       a.drainInbox,
+		},
+	}
+	eng.RestoreCoverage()
+	eng.SyncGraph()
+	return eng, nil
+}
+
+// pathDirectories re-exposes executable search directories as read-only
+// mounts after the home and active work locations are hidden.
+func pathDirectories(pathValue string) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	for _, entry := range filepath.SplitList(pathValue) {
+		if entry == "" {
+			continue
+		}
+		abs, err := filepath.Abs(entry)
+		if err != nil {
+			continue
+		}
+		if st, err := os.Stat(abs); err == nil && st.IsDir() && !seen[abs] {
+			seen[abs] = true
+			paths = append(paths, abs)
+		}
+	}
+	return paths
+}
+
+func investigationAttempts(ctf bool) int {
+	if ctf {
+		return 2
+	}
+	return 1
+}

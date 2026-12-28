@@ -64,6 +64,7 @@ type UsageRecord struct {
 	Retries        int // retry index of this attempt (0 = first)
 	RateLimited    bool
 	RateLimitLimit int           // provider TPM/RPM limit when reported (0 = unknown)
+	RateLimitKind  string        // "tpm" or "rpm" when the limit's unit was reported
 	RetryAfter     time.Duration // provider-stated wait when reported
 	Status         int
 	Error          string // short category (e.g. "http_413"), never a raw provider body

@@ -102,7 +102,9 @@ type Engine struct {
 	// Learned from provider 413/429 responses with an explicit per-minute token limit.
 	tpmMu         sync.Mutex
 	tpmLimit      int
+	rpmLimit      int // learned requests-per-minute cap, paced between requests
 	tpmRetryAfter time.Duration
+	win           rateWindow // spend inside the current provider per-minute window
 
 	supMu  sync.Mutex
 	crewMu sync.Mutex // protects crew and helper fields
@@ -206,10 +208,80 @@ func (e *Engine) rateLimit() (int, time.Duration) {
 	return e.tpmLimit, e.tpmRetryAfter
 }
 
+// providerWindow is the provider's per-minute window length; a var so tests shrink it.
+var providerWindow = time.Minute
+
+// rateWindow is one provider per-minute window of spend: tokens and requests.
+type rateWindow struct {
+	start    time.Time
+	tokens   int
+	requests int
+}
+
+// SetRPMLimit records a requests-per-minute cap learned from a provider 429.
+func (e *Engine) SetRPMLimit(limit int) {
+	if e == nil || limit <= 0 {
+		return
+	}
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	e.rpmLimit = limit
+}
+
+func (e *Engine) rollWindowLocked(now time.Time) {
+	if e.win.start.IsZero() || now.Sub(e.win.start) >= providerWindow {
+		e.win = rateWindow{start: now}
+	}
+}
+
+// markRequest counts one model request against the current provider window;
+// 429 answers count on the provider's side too, so attempts are counted before sending.
+func (e *Engine) markRequest() {
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	e.rollWindowLocked(time.Now())
+	e.win.requests++
+}
+
+// markTokens adds a completed request's reported token spend to the window.
+func (e *Engine) markTokens(n int) {
+	if n <= 0 {
+		return
+	}
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	e.rollWindowLocked(time.Now())
+	e.win.tokens += n
+}
+
+// paceWait returns how long to wait before the next request so it fits the
+// learned per-minute token and request budgets, instead of burning a 429 on it.
+func (e *Engine) paceWait(estTokens int) time.Duration {
+	if e == nil {
+		return 0
+	}
+	e.tpmMu.Lock()
+	defer e.tpmMu.Unlock()
+	now := time.Now()
+	e.rollWindowLocked(now)
+	var wait time.Duration
+	if e.rpmLimit > 0 && e.win.requests >= e.rpmLimit {
+		wait = e.win.start.Add(providerWindow).Sub(now)
+	}
+	if e.tpmLimit > 0 && e.win.tokens+max(estTokens, 0) >= e.tpmLimit {
+		if w := e.win.start.Add(providerWindow).Sub(now); w > wait {
+			wait = w
+		}
+	}
+	return max(0, min(wait, providerWindow))
+}
+
 func (e *Engine) params() model.Params {
 	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: e.reply(), Effort: e.Cfg.Effort, Operation: "investigation"}
 	if limit, _ := e.rateLimit(); limit > 0 {
-		// Leave prompt room under the provider's per-minute token budget.
+		// Only a provider-reported per-minute token budget constrains the
+		// completion allowance; without one, the full configured reply budget
+		// goes out so capable providers are not truncated at a fixed cap.
 		p.MaxTokens = max(256, min(p.MaxTokens, limit/2))
 	}
 	if eff, _ := model.NormalizeEffort(p.Effort); eff != "" && eff != "off" {

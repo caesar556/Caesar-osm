@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"slices"
 	"strings"
 	"time"
@@ -138,13 +139,35 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		var rep model.Reply
 		var err error
 		toolSchemaRetries, compactRetries := 0, 0
+		rateWaited, rateWaits, rlBackoff := time.Duration(0), 0, 3*time.Second
 		for {
+			if w := e.paceWait(chars(msgs)/4 + p.MaxTokens); w > 0 {
+				e.note("[agent] pacing the provider's per-minute window: waiting %s before the next request", w.Round(time.Second))
+				select {
+				case <-time.After(w):
+				case <-ctx.Done():
+					return msgs, "", "killed", nil
+				}
+			}
+			e.markRequest()
 			rep, err = e.Model.Chat(ctx, msgs, schema, p)
+			if err == nil {
+				e.markTokens(rep.PromptTokens + rep.GenTokens)
+			}
 			if err != nil && ctx.Err() == nil {
 				limit, _, _, wait, hasLimit := model.RateLimitDetails(err)
 				if hasLimit {
-					e.SetRateLimit(limit, wait)
-					p = e.params()
+					lower := strings.ToLower(err.Error())
+					if strings.Contains(lower, "tpm") || strings.Contains(lower, "tokens per minute") {
+						// A tokens-per-minute limit bounds prompt plus reply tokens.
+						e.SetRateLimit(limit, wait)
+						p = e.params()
+					} else {
+						// A requests-per-minute limit (e.g. "Limit 3 requests/minute") is
+						// paced by request count, not treated as a token budget.
+						e.SetRateLimit(0, wait)
+						e.SetRPMLimit(limit)
+					}
 				}
 				if (overflowRE.MatchString(err.Error()) || hasLimit) && compactRetries < 2 {
 					compactRetries++
@@ -159,10 +182,32 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 						case <-ctx.Done():
 							return msgs, "", "killed", nil
 						}
+						rateWaited += wait
 					} else {
 						e.note("[agent] prompt exceeded provider token budget; compacting context and retrying")
 					}
 					continue
+				}
+				if hasLimit || model.IsRateLimitText(err.Error()) {
+					// Keep waiting out per-minute windows inside the patience budget
+					// instead of failing the investigation once compaction is exhausted.
+					wait := max(wait, rlBackoff)
+					if wait > time.Minute {
+						wait = time.Minute
+					}
+					rlBackoff = min(rlBackoff*2, time.Minute)
+					if budget := model.RateWaitBudget(); rateWaits < 24 && rateWaited+wait <= budget {
+						e.note("[agent] provider rate limit; waiting %s for the per-minute window, then continuing (%s/%s of the patience budget used)",
+							wait.Round(time.Second), rateWaited.Round(time.Second), budget.Round(time.Second))
+						select {
+						case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/4+1))):
+						case <-ctx.Done():
+							return msgs, "", "killed", nil
+						}
+						rateWaited += wait
+						rateWaits++
+						continue
+					}
 				}
 			}
 			if err != nil && ctx.Err() == nil && toolSchemaRetries == 0 && rejectedUnknownTool(err) {
@@ -205,7 +250,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		st.Step()
 		e.emit(Event{Kind: "step", Step: st.Steps(), Prompt: rep.PromptTokens, Gen: rep.GenTokens, TPS: rep.TPS})
 		if rep.Cut {
-			e.note("[agent] reply cut at the %d-token reply limit", e.reply())
+			e.note("[agent] reply cut at the %d-token reply limit", p.MaxTokens)
 		}
 		if len(calls) == 0 && rep.Cut {
 			if checks < 2 {

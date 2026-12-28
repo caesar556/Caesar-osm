@@ -25,13 +25,41 @@ type extToolSpec struct {
 }
 
 var extTools = []extToolSpec{
-	{Name: "subfinder", GoPkg: "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest", Recon: true, UsedBy: "recon_lookup (subdomains)", VerFlag: "-version"},
-	{Name: "naabu", GoPkg: "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest", Recon: true, UsedBy: "recon_ports (fast port discovery)", VerFlag: "-version"},
+	{
+		Name:    "subfinder",
+		GoPkg:   "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+		Recon:   true,
+		UsedBy:  "recon_lookup (subdomains)",
+		VerFlag: "-version",
+	},
+	{
+		Name:    "naabu",
+		GoPkg:   "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+		Recon:   true,
+		UsedBy:  "recon_ports (fast port discovery)",
+		VerFlag: "-version",
+	},
 	{Name: "nmap", SysPkg: "nmap", Recon: true, UsedBy: "recon_ports (service/version) & run_shell", VerFlag: "--version"},
 	{Name: "bbot", PipPkg: "bbot", Recon: true, UsedBy: "recon_lookup (subdomains)", VerFlag: "--version"},
-	{Name: "amass", GoPkg: "github.com/owasp-amass/amass/v4/cmd/amass@latest", Recon: true, UsedBy: "recon_lookup (subdomains)", VerFlag: "-version"},
-	{Name: "nuclei", GoPkg: "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest", UsedBy: "nuclei tool (CVE/template scan)", VerFlag: "-version"},
-	{Name: "httpx", GoPkg: "github.com/projectdiscovery/httpx/cmd/httpx@latest", UsedBy: "run_shell / HTTP probing", VerFlag: "-version"},
+	{
+		Name:    "amass",
+		GoPkg:   "github.com/owasp-amass/amass/v4/cmd/amass@latest",
+		Recon:   true,
+		UsedBy:  "recon_lookup (subdomains)",
+		VerFlag: "-version",
+	},
+	{
+		Name:    "nuclei",
+		GoPkg:   "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+		UsedBy:  "nuclei tool (CVE/template scan)",
+		VerFlag: "-version",
+	},
+	{
+		Name:    "httpx",
+		GoPkg:   "github.com/projectdiscovery/httpx/cmd/httpx@latest",
+		UsedBy:  "run_shell / HTTP probing",
+		VerFlag: "-version",
+	},
 	{Name: "msfconsole", SysPkg: "metasploit-framework", UsedBy: "msf_search, msf_info, msf_exec", VerFlag: "--version"},
 	{Name: "chromium", SysPkg: "chromium", UsedBy: "crawl, prove_xss", VerFlag: "--version"},
 }
@@ -115,7 +143,10 @@ func (a *App) showAllTools() {
 	}
 	rows := make([][]string, 0, len(defs)+len(unavailableRows)+len(tools.Groups()))
 	for _, d := range defs {
-		rows = append(rows, []string{d.Function.Name, "active", truncateRunes(strings.ReplaceAll(d.Function.Description, "\n", " "), 68)})
+		rows = append(rows, []string{
+			d.Function.Name, "active",
+			truncateRunes(strings.ReplaceAll(d.Function.Description, "\n", " "), 68),
+		})
 	}
 	rows = append(rows, unavailableRows...)
 	for _, g := range tools.Groups() {

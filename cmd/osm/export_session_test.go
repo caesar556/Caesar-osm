@@ -48,7 +48,10 @@ func TestExportSessionCopiesCompleteRunUnderTargetFolder(t *testing.T) {
 	if !strings.HasSuffix(destination, filepath.Join("example.com", "session-1")) {
 		t.Fatalf("destination = %q", destination)
 	}
-	for _, rel := range []string{"state.json", "example.com.md", "example.com.json", "execution-journal.jsonl", filepath.Join("artifacts", "page.txt")} {
+	for _, rel := range []string{
+		"state.json", "example.com.md", "example.com.json",
+		"execution-journal.jsonl", filepath.Join("artifacts", "page.txt"),
+	} {
 		if _, err := os.Stat(filepath.Join(destination, rel)); err != nil {
 			t.Errorf("missing exported %s: %v", rel, err)
 		}

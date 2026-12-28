@@ -1,0 +1,300 @@
+package main
+
+import (
+	"bytes"
+	"caesar-osm/modules/config"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestNaturalLanguageSingleShotWorkflow(t *testing.T) {
+	// Mock OpenAI-compatible SSE streaming server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []map[string]any{
+			{
+				"choices": []map[string]any{{
+					"index": 0,
+					"delta": map[string]any{"role": "assistant", "content": "Investigation complete "},
+				}},
+			},
+			{
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"content": "for example.com."},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 12},
+			},
+		}
+		for _, ch := range chunks {
+			b, _ := json.Marshal(ch)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	runsDir := filepath.Join(tmpDir, "runs")
+
+	var outBuf bytes.Buffer
+	ui := NewUI(&outBuf)
+	app := NewApp(cfg, cfgPath, runsDir, ui)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	code := app.RunSingleShot(ctx, "Start investigating example.com", "example.com")
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d; output:\n%s", code, outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "Investigation complete for example.com.") {
+		t.Fatalf("expected streamed completion in output, got:\n%s", outBuf.String())
+	}
+
+	sessions, err := ListSessions(runsDir)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("expected 1 persisted Blackboard session, got %+v (err=%v)", sessions, err)
+	}
+}
+
+func TestPathDirectoriesKeepsOnlyExistingDirectories(t *testing.T) {
+	base := t.TempDir()
+	bin := filepath.Join(base, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	dirs := strings.Join(
+		[]string{bin, outside, filepath.Join(base, "missing"), bin},
+		string(os.PathListSeparator),
+	)
+	got := pathDirectories(dirs)
+	if len(got) != 2 || got[0] != bin || got[1] != outside {
+		t.Fatalf("pathDirectories() = %#v, want %q and %q", got, bin, outside)
+	}
+}
+
+func TestInvestigationAttemptsRetryOnlyForCTF(t *testing.T) {
+	if got := investigationAttempts(false); got != 1 {
+		t.Fatalf("ordinary investigation attempts = %d, want 1", got)
+	}
+	if got := investigationAttempts(true); got != 2 {
+		t.Fatalf("CTF investigation attempts = %d, want 2", got)
+	}
+}
+
+func TestConversationalChatWithoutTarget(t *testing.T) {
+	var seenRequests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRequests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []map[string]any{
+			{
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"role": "assistant", "content": "Hey! Doing great — what target or security question are we looking at today?"},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 15},
+			},
+		}
+		for _, ch := range chunks {
+			b, _ := json.Marshal(ch)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	_ = config.Save(cfgPath, cfg)
+
+	var outBuf bytes.Buffer
+	ui := NewUI(&outBuf)
+	app := NewApp(cfg, cfgPath, filepath.Join(tmpDir, "runs"), ui)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// "hi" without any target or scope should chat naturally, NOT warn about missing scope!
+	exit, _ := app.HandleInput(ctx, "hi")
+	if exit {
+		t.Fatal("did not expect exit on 'hi'")
+	}
+	out := outBuf.String()
+	if strings.Contains(out, "No target or scope found") {
+		t.Fatalf("expected conversational reply instead of scope warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Hey! Doing great") {
+		t.Fatalf("expected human-like reply in output, got:\n%s", out)
+	}
+	if seenRequests != 1 {
+		t.Fatalf("expected 1 LLM request, got %d", seenRequests)
+	}
+	if len(app.chatMsgs) != 3 { // system + user + assistant
+		t.Fatalf("expected 3 chatMsgs, got %d", len(app.chatMsgs))
+	}
+
+	// /btw should also work without mutating chatMsgs.
+	outBuf.Reset()
+	app.HandleInput(ctx, "/btw what is SSRF?")
+	if !strings.Contains(outBuf.String(), "Hey! Doing great") {
+		t.Fatalf("expected /btw reply, got:\n%s", outBuf.String())
+	}
+	if len(app.chatMsgs) != 3 {
+		t.Fatalf("expected /btw not to mutate chatMsgs, got %d", len(app.chatMsgs))
+	}
+}
+
+func TestConversationalChatUsesPublicResearchTools(t *testing.T) {
+	var mu sync.Mutex
+	modelCalls, searchCalls := 0, 0
+	var sawToolSchema, sawToolResult, sawFullBudget bool
+	toolResultHits := 0
+	searchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		searchCalls++
+		mu.Unlock()
+		if r.URL.Query().Get("q") == "" {
+			t.Error("web search query was empty")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"NVD PHP result 1","url":"https://nvd.nist.gov/example/1","content":"PHP 5 CVE 1"},{"title":"NVD PHP result 2","url":"https://nvd.nist.gov/example/2","content":"PHP 5 CVE 2"},{"title":"NVD PHP result 3","url":"https://nvd.nist.gov/example/3","content":"PHP 5 CVE 3"},{"title":"NVD PHP result 4","url":"https://nvd.nist.gov/example/4","content":"PHP 5 CVE 4"}]}`))
+	}))
+	defer searchSrv.Close()
+
+	modelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Tools     []map[string]any `json:"tools"`
+			MaxTokens int              `json:"max_tokens"`
+			Messages  []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode model request: %v", err)
+		}
+		mu.Lock()
+		modelCalls++
+		callNum := modelCalls
+		if len(request.Tools) > 0 {
+			sawToolSchema = true
+		}
+		if request.MaxTokens > 512 {
+			sawFullBudget = true
+		}
+		for _, message := range request.Messages {
+			if message.Role == "tool" && strings.Contains(message.Content, "nvd.nist.gov") {
+				sawToolResult = true
+				var result struct {
+					Hits []any `json:"hits"`
+				}
+				if err := json.Unmarshal([]byte(message.Content), &result); err == nil {
+					toolResultHits = len(result.Hits)
+				}
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if callNum%2 == 1 {
+			response := map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant", "content": "",
+					"tool_calls": []any{map[string]any{
+						"id": "search-" + fmt.Sprint(callNum), "type": "function",
+						"function": map[string]any{"name": "web_search", "arguments": `{"query":"PHP 5 CVEs NVD"}`},
+					}},
+				}}},
+				"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 3},
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				t.Errorf("encode model tool response: %v", err)
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"I searched public results. NVD is a starting point: https://nvd.nist.gov/vuln/search/results?query=PHP+5"}}],"usage":{"prompt_tokens":40,"completion_tokens":18}}`))
+	}))
+	defer modelSrv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = modelSrv.URL + "/v1"
+	cfg.Providers["local"] = p
+	cfg.WebResearch.SearxNGEndpoint = searchSrv.URL
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var outBuf bytes.Buffer
+	app := NewApp(cfg, cfgPath, filepath.Join(tmpDir, "runs"), NewUI(&outBuf))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	app.StartChat(ctx, "Can you search for CVEs affecting PHP 5?")
+	if !strings.Contains(outBuf.String(), "nvd.nist.gov") {
+		t.Fatalf("chat answer did not include the source returned by web search: %s", outBuf.String())
+	}
+	if len(app.chatMsgs) < 5 {
+		t.Fatalf("expected chat history to retain the tool call and result, got %d messages", len(app.chatMsgs))
+	}
+
+	outBuf.Reset()
+	app.HandleInput(ctx, "/btw look up PHP 5 CVEs")
+	if !strings.Contains(outBuf.String(), "nvd.nist.gov") {
+		t.Fatalf("/btw answer did not include the source returned by web search: %s", outBuf.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if modelCalls != 4 || searchCalls != 2 {
+		t.Fatalf("model calls=%d, search calls=%d; want 4 and 2", modelCalls, searchCalls)
+	}
+	if !sawToolSchema || !sawToolResult || toolResultHits != 3 || !sawFullBudget {
+		t.Fatalf(
+			"model did not receive bounded public research data with the full completion budget (schema=%v result=%v hits=%d budget=%v)",
+			sawToolSchema, sawToolResult, toolResultHits, sawFullBudget,
+		)
+	}
+}

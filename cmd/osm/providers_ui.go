@@ -29,12 +29,52 @@ type providerPreset struct {
 }
 
 var providerPresets = []providerPreset{
-	{Name: "openrouter", Type: "openai-compatible", BaseURL: "https://openrouter.ai/api/v1", KeyEnv: "OPENROUTER_API_KEY", Default: "openrouter/auto", Note: "hosted · many free & paid models"},
-	{Name: "groq", Type: "openai-compatible", BaseURL: "https://api.groq.com/openai/v1", KeyEnv: "GROQ_API_KEY", Default: "llama-3.3-70b-versatile", Note: "hosted · fast inference"},
-	{Name: "openai", Type: "openai", BaseURL: "https://api.openai.com/v1", KeyEnv: "OPENAI_API_KEY", Default: "gpt-4o", Note: "hosted · OpenAI"},
-	{Name: "anthropic", Type: "anthropic", BaseURL: "https://api.anthropic.com/v1", KeyEnv: "ANTHROPIC_API_KEY", Default: "claude-sonnet-4-20250514", Note: "hosted · Anthropic"},
-	{Name: "ollama", Type: "openai-compatible", BaseURL: "http://127.0.0.1:11434/v1", Default: "qwen2.5:14b", Note: "local · Ollama"},
-	{Name: "local", Type: "llama-server", BaseURL: "http://127.0.0.1:8090/v1", Default: "default", Note: "local · llama-server / vLLM"},
+	{
+		Name:    "openrouter",
+		Type:    "openai-compatible",
+		BaseURL: "https://openrouter.ai/api/v1",
+		KeyEnv:  "OPENROUTER_API_KEY",
+		Default: "openrouter/auto",
+		Note:    "hosted · many free & paid models",
+	},
+	{
+		Name:    "groq",
+		Type:    "openai-compatible",
+		BaseURL: "https://api.groq.com/openai/v1",
+		KeyEnv:  "GROQ_API_KEY",
+		Default: "llama-3.3-70b-versatile",
+		Note:    "hosted · fast inference",
+	},
+	{
+		Name:    "openai",
+		Type:    "openai",
+		BaseURL: "https://api.openai.com/v1",
+		KeyEnv:  "OPENAI_API_KEY",
+		Default: "gpt-4o",
+		Note:    "hosted · OpenAI",
+	},
+	{
+		Name:    "anthropic",
+		Type:    "anthropic",
+		BaseURL: "https://api.anthropic.com/v1",
+		KeyEnv:  "ANTHROPIC_API_KEY",
+		Default: "claude-sonnet-4-20250514",
+		Note:    "hosted · Anthropic",
+	},
+	{
+		Name:    "ollama",
+		Type:    "openai-compatible",
+		BaseURL: "http://127.0.0.1:11434/v1",
+		Default: "qwen2.5:14b",
+		Note:    "local · Ollama",
+	},
+	{
+		Name:    "local",
+		Type:    "llama-server",
+		BaseURL: "http://127.0.0.1:8090/v1",
+		Default: "default",
+		Note:    "local · llama-server / vLLM",
+	},
 }
 
 type discoveredModel struct {
@@ -82,7 +122,10 @@ func discoverProviderModels(ctx context.Context, cfg config.Config, onlyProvider
 				if err != nil {
 					off = err.Error()
 				}
-				out = append([]discoveredModel{{Provider: provName, ModelID: pc.Model, Context: pc.ContextTokens, Offline: off}}, out...)
+				out = append([]discoveredModel{{
+					Provider: provName, ModelID: pc.Model,
+					Context: pc.ContextTokens, Offline: off,
+				}}, out...)
 			} else if len(out) == 0 {
 				off := "no models listed"
 				if err != nil {

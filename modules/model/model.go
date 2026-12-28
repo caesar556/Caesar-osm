@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -130,6 +131,7 @@ type rateLimitInfo struct {
 	limit      int
 	requested  int
 	used       int
+	kind       string // "tpm" or "rpm" when the body named the limit's unit
 }
 
 var (
@@ -139,6 +141,31 @@ var (
 	tpmUsedRE      = regexp.MustCompile(`(?i)used\s*[:=]?\s*(\d+)`)
 	tryAgainRE     = regexp.MustCompile(`(?i)try again in\s*(\d+(?:\.\d+)?)\s*(ms|s|seconds?|m|minutes?)`)
 )
+
+// IsRateLimitText reports whether an error string describes a provider rate
+// limit (HTTP 429 or a TPM/RPM window) rather than a hard failure.
+func IsRateLimitText(s string) bool {
+	lower := strings.ToLower(s)
+	for _, marker := range []string{"429", "rate limit", "tpm", "rpm", "too many requests"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// RateWaitBudget bounds how long callers keep waiting out provider per-minute
+// windows within one operation before giving up. OSM_RATE_WAIT_SECONDS applies
+// to every operation (chat and investigation); OSM_CHAT_RATE_WAIT_SECONDS is
+// still honored for compatibility; the default is 5 minutes.
+func RateWaitBudget() time.Duration {
+	for _, name := range []string{"OSM_RATE_WAIT_SECONDS", "OSM_CHAT_RATE_WAIT_SECONDS"} {
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 5 * time.Minute
+}
 
 // RateLimitDetails extracts a provider's stated limit and wait from any error
 // returned by Chat (413 or 429), so callers can shrink context and pace retries.
@@ -185,11 +212,11 @@ func parseRateLimit(raw []byte, header string) rateLimitInfo {
 	}
 	if m := tpmLimitRE.FindStringSubmatch(s); m != nil {
 		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
-			info.limit = v
+			info.limit, info.kind = v, "tpm"
 		}
 	} else if m := rpmLimitRE.FindStringSubmatch(s); m != nil {
 		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
-			info.limit = v
+			info.limit, info.kind = v, "rpm"
 		}
 	}
 	if m := tpmRequestedRE.FindStringSubmatch(s); m != nil {
@@ -308,6 +335,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 			Retries:        try,
 			RateLimited:    status == http.StatusTooManyRequests || status == http.StatusRequestEntityTooLarge && a.rl.limit > 0,
 			RateLimitLimit: a.rl.limit,
+			RateLimitKind:  a.rl.kind,
 			RetryAfter:     a.after,
 			Status:         status,
 			Error:          errorCategory(status, err),
@@ -519,8 +547,11 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 		}
 		var out struct {
 			Choices []struct {
-				Message Msg
-				Finish  string `json:"finish_reason"`
+				Message struct {
+					Msg
+					ReasoningAlt string `json:"reasoning"` // OpenAI/Groq reasoning models put the text here
+				}
+				Finish string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage   usage   `json:"usage"`
 			Timings timings `json:"timings"`
@@ -531,7 +562,11 @@ func (c *Client) send(ctx context.Context, hc *http.Client, body []byte) (Reply,
 		if len(out.Choices) == 0 {
 			return Reply{}, resp.StatusCode, fmt.Errorf("model server: no choices: %.300s", raw)
 		}
-		rep = Reply{Msg: out.Choices[0].Message, PromptTokens: out.Usage.Prompt, GenTokens: out.Usage.Completion, TPS: out.Timings.Gen,
+		m := out.Choices[0].Message.Msg
+		if m.Reasoning == "" {
+			m.Reasoning = out.Choices[0].Message.ReasoningAlt
+		}
+		rep = Reply{Msg: m, PromptTokens: out.Usage.Prompt, GenTokens: out.Usage.Completion, TPS: out.Timings.Gen,
 			Cut: out.Choices[0].Finish == "length"}
 	}
 	if rep.TPS == 0 && rep.GenTokens > 0 { // includes network and prompt time, so a lower bound
@@ -559,9 +594,10 @@ func (c *Client) readStream(r io.Reader) (Reply, error) {
 		var ch struct {
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
-					Reasoning string `json:"reasoning_content"`
-					ToolCalls []struct {
+					Content    string `json:"content"`
+					Reasoning  string `json:"reasoning_content"`
+					Reasoning2 string `json:"reasoning"` // OpenAI/Groq reasoning models stream the text here
+					ToolCalls  []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
 						Type     string `json:"type"`
@@ -594,6 +630,10 @@ func (c *Client) readStream(r io.Reader) (Reply, error) {
 			if d.Reasoning != "" {
 				reasoning.WriteString(d.Reasoning)
 				c.Stream(true, d.Reasoning)
+			}
+			if d.Reasoning2 != "" {
+				reasoning.WriteString(d.Reasoning2)
+				c.Stream(true, d.Reasoning2)
 			}
 			if d.Content != "" {
 				content.WriteString(d.Content)
