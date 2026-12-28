@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"caesar-osm/modules/model"
+	"caesar-osm/modules/tools"
 )
 
 const conversationalSystemPrompt = `You are Caesar OSM, an autonomous security investigation assistant and knowledgeable security partner.
@@ -20,6 +21,7 @@ Style & tone:
 - When the user greets you (e.g. "hi", "hello", "how are you?") or makes casual conversation, respond like a friendly human — brief, natural, and approachable. Do NOT dump command manuals or refuse to chat just because no target is set.
 - When the user asks security questions (concepts, methodologies, vulnerabilities, remediation, tool usage), answer clearly and accurately.
 - When asked what you can do or how you test/exploit authorized targets, explain Caesar OSM's workflow: explicit scope allowlist (/scope or target in prompt) -> recon & attack-surface mapping -> vulnerability scanning (nuclei, crawl, HTTP probing) -> hypothesis-driven verification via exploit_attempt (with prerequisite, scope, human-approval, and evidence gates) and prove_* tools -> verified findings & reports (/report).
+- For current, unfamiliar, or version-specific technical/security questions (including CVEs, advisories, scripts, and compatibility), use the public web research tools when available. Read primary sources and include source URLs in the answer. These tools research public information; they do not test targets.
 - If the user wants to run an active security investigation, let them know they can simply name a domain, IP, CIDR, or URL (for example, "Investigate example.com") or set a scope with /scope <target>.
 - IMPORTANT: In this conversational mode you do NOT have shell or filesystem tools attached. NEVER invent, guess, or fabricate directory listings, file contents, command outputs, or scan results. If the user asks to run a local shell command (such as ls, pwd, cat), tell them to prefix it with ! (for example: !ls) or start an investigation.`
 
@@ -90,20 +92,18 @@ func (a *App) StartChat(ctx context.Context, input string) {
 		cancel()
 	}()
 
-	rep, err := gw.For("executor").Complete(runCtx, msgs, nil, model.Params{
+	msgs, answer, err := a.completeChat(runCtx, gw.For("executor"), msgs, model.Params{
 		MaxTokens: maxTok,
 		Effort:    effort,
-	})
+	}, bus)
 	if err != nil {
 		bus.EmitCritical(UIEvent{Kind: EvDone, Err: err})
 		return
 	}
-
-	a.usage.Record("executor", rep)
-	answer := strings.TrimSpace(rep.Msg.Content)
+	answer = strings.TrimSpace(answer)
 
 	a.mu.Lock()
-	a.chatMsgs = append(a.chatMsgs, model.Msg{Role: "assistant", Content: answer})
+	a.chatMsgs = msgs
 	a.lastAnswer = answer
 	a.mu.Unlock()
 
@@ -135,7 +135,7 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	var msgs []model.Msg
 	msgs = append(msgs, model.Msg{
 		Role:    "system",
-		Content: "You are Caesar OSM answering a quick side question (/btw). Be concise, direct, and helpful. Do not assume you are running tools.",
+		Content: "You are Caesar OSM answering a quick side question (/btw). Be concise, direct, and helpful. For current, unfamiliar, or version-specific technical/security questions, use the public web research tools when available, read primary sources, and include source URLs. These tools do public research only; they do not test targets.",
 	})
 	if a.state != nil {
 		snap := a.state.Snapshot()
@@ -160,21 +160,215 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	bus.StartDispatcher(ctx, a.ui.HandleEvent)
 	defer bus.Close()
 
-	rep, err := gw.For("executor").Complete(ctx, msgs, nil, model.Params{
+	msgs, answer, err := a.completeChat(ctx, gw.For("executor"), msgs, model.Params{
 		MaxTokens: maxTok,
 		Effort:    "low",
-	})
+	}, bus)
 	if err != nil {
 		bus.EmitCritical(UIEvent{Kind: EvDone, Err: err})
 		return
 	}
 
-	a.usage.Record("executor", rep)
-	answer := strings.TrimSpace(rep.Msg.Content)
+	answer = strings.TrimSpace(answer)
 	a.mu.Lock()
 	a.lastAnswer = answer
 	a.mu.Unlock()
 	bus.EmitCritical(UIEvent{Kind: EvAnswer, Text: answer})
+}
+
+// completeChat attaches only read-only public research tools to conversational turns.
+// It does not expose shell, target, or exploit tools in free-form chat.
+func (a *App) completeChat(ctx context.Context, provider model.Provider, msgs []model.Msg, params model.Params, bus *EventBus) ([]model.Msg, string, error) {
+	if provider == nil {
+		return msgs, "", fmt.Errorf("model provider is unavailable")
+	}
+	// Leave room for prompt and tool results under hosted-provider TPM caps.
+	if params.MaxTokens <= 0 || params.MaxTokens > 512 {
+		params.MaxTokens = 512
+	}
+	for i := range msgs {
+		if msgs[i].Role == "tool" {
+			msgs[i].Content = truncateChatText(msgs[i].Content, 1200)
+		}
+	}
+	var researchTools *tools.Tools
+	var cleanup func()
+	var schema json.RawMessage
+	if provider.Capabilities().NativeToolCalling {
+		if dir, err := os.MkdirTemp("", "caesar-osm-chat-research-"); err == nil {
+			cfg := a.cfg.WebResearch
+			researchTools = &tools.Tools{Extra: &tools.Extra{
+				RunDir: dir, Investigation: "chat",
+				WebResearch: tools.WebResearchConfig{
+					GoogleAPIKey: cfg.GoogleAPIKey, GoogleCSEID: cfg.GoogleCSEID,
+					NVDAPIKey: cfg.NVDAPIKey, GitHubToken: cfg.GitHubToken,
+					SearxNGEndpoint: cfg.SearxNGEndpoint,
+					MaxResults:      cfg.MaxResults, TimeoutSeconds: cfg.TimeoutSeconds,
+				},
+			}}
+			cleanup = func() { _ = os.RemoveAll(dir) }
+			researchTools.Call(ctx, "load", `{"name":"web_research"}`)
+			schema = tools.PublicResearchSchemas()
+		}
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	toolCalls := 0
+	for turn := 0; turn < 14; turn++ {
+		rep, err := provider.Complete(ctx, msgs, schema, params)
+		if err != nil {
+			return msgs, "", err
+		}
+		a.usage.Record("executor", rep)
+		msg := rep.Msg
+		msgs = append(msgs, msg)
+		if len(msg.ToolCalls) == 0 {
+			return msgs, msg.Content, nil
+		}
+		if researchTools == nil {
+			return msgs, msg.Content, nil
+		}
+		limitReached := false
+		for _, call := range msg.ToolCalls {
+			id := bus.NextExecID()
+			args := compactChatResearchArgs(call.Function.Name, call.Function.Arguments)
+			bus.EmitCritical(UIEvent{Kind: EvToolStart, ExecID: id, Tool: call.Function.Name, Args: args})
+			var result tools.Result
+			if toolCalls >= 12 {
+				limitReached = true
+				result = tools.Result{Out: "(not run: public research call limit reached)"}
+			} else {
+				toolCalls++
+				result = researchTools.Call(ctx, call.Function.Name, args)
+				result.Out = compactChatResearchResult(call.Function.Name, result.Out)
+			}
+			bus.EmitCritical(UIEvent{Kind: EvToolDone, ExecID: id, Tool: call.Function.Name, Args: args, Out: result.Out, Result: result})
+			msgs = append(msgs, model.Msg{Role: "tool", ToolCallID: call.ID, Content: result.Out})
+		}
+		if limitReached {
+			msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] The public research call limit for this reply has been reached. Summarize the sources and findings already returned."})
+			schema = nil
+		}
+	}
+	return msgs, "", fmt.Errorf("public research tool loop exceeded its reply limit")
+}
+
+func compactChatResearchArgs(name, raw string) string {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(raw), &args); err != nil || args == nil {
+		return raw
+	}
+	switch name {
+	case "web_search":
+		args["limit"] = 3
+	case "web_research":
+		args["max_queries"], args["max_pages"] = 2, 2
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func compactChatResearchResult(name, raw string) string {
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return truncateChatText(raw, 3500)
+	}
+	switch name {
+	case "web_search":
+		if hits, ok := out["hits"].([]any); ok {
+			if len(hits) > 3 {
+				hits = hits[:3]
+			}
+			for _, item := range hits {
+				if hit, ok := item.(map[string]any); ok {
+					delete(hit, "id")
+					delete(hit, "query_id")
+					delete(hit, "domain")
+					delete(hit, "rank")
+					delete(hit, "discovered_at")
+					if snippet, ok := hit["snippet"].(string); ok {
+						hit["snippet"] = truncateChatText(snippet, 180)
+					}
+				}
+			}
+			out["hits"] = hits
+		}
+		delete(out, "query")
+	case "web_open":
+		delete(out, "artifact_path")
+		delete(out, "body_hash")
+		delete(out, "links")
+		if text, ok := out["extracted_text"].(string); ok {
+			out["extracted_text"] = truncateChatText(text, 2500)
+		}
+		if blocks, ok := out["code_blocks"].([]any); ok {
+			if len(blocks) > 2 {
+				blocks = blocks[:2]
+			}
+			for _, item := range blocks {
+				if block, ok := item.(map[string]any); ok {
+					if text, ok := block["content"].(string); ok {
+						block["content"] = truncateChatText(text, 800)
+					}
+					if text, ok := block["context"].(string); ok {
+						block["context"] = truncateChatText(text, 160)
+					}
+				}
+			}
+			out["code_blocks"] = blocks
+		}
+	case "web_research":
+		delete(out, "correlations")
+		for _, key := range []string{"queries", "documents", "findings", "provider_status", "next_steps"} {
+			if items, ok := out[key].([]any); ok {
+				maxItems := 4
+				if key == "provider_status" {
+					maxItems = 5
+				}
+				if len(items) > maxItems {
+					items = items[:maxItems]
+				}
+				if key == "findings" {
+					for _, item := range items {
+						if finding, ok := item.(map[string]any); ok {
+							delete(finding, "conditions")
+							delete(finding, "affected_ranges")
+							delete(finding, "prerequisites")
+							delete(finding, "exploit_conditions")
+							delete(finding, "references")
+						}
+					}
+				}
+				out[key] = items
+			}
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return truncateChatText(raw, 3500)
+	}
+	serialized := string(b)
+	if len([]rune(serialized)) > 3500 {
+		bounded, _ := json.Marshal(map[string]string{
+			"status": "truncated",
+			"result": truncateChatText(serialized, 2200),
+		})
+		return string(bounded)
+	}
+	return serialized
+}
+
+func truncateChatText(text string, maxChars int) string {
+	runes := []rune(text)
+	if len(runes) <= maxChars {
+		return text
+	}
+	return string(runes[:maxChars]) + "… [truncated]"
 }
 
 // clearConversation resets chat history and active session state (/new, /clear).

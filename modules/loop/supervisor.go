@@ -345,7 +345,7 @@ func (s *DefaultSupervisor) After(name, args, out string) (string, bool) {
 			}
 			s.hangs[sig]++
 		}
-		out += "\n(hang detected: command exceeded timeout and its process group was terminated. Narrow the command, increase timeout_seconds, or use background=true with os_proc.)"
+		out += "\n(hang detected: command exceeded timeout and its process group was terminated. Increase timeout_seconds for the next run, or use background=true and monitor it with os_proc.)"
 	}
 
 	var a any

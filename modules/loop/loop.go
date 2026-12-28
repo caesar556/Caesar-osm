@@ -110,6 +110,15 @@ type Engine struct {
 // context_length_exceeded, Anthropic "prompt is too long"), not a timeout's "context deadline exceeded".
 var overflowRE = regexp.MustCompile(`(?i)HTTP 413|request too large|context[ _](size|length|window|limit)|too long|too many tokens`)
 
+func rejectedUnknownTool(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "not in request.tools") &&
+		(strings.Contains(s, "attempted to call tool") || strings.Contains(s, "tool call validation failed"))
+}
+
 const (
 	replyRoom    = 2048  // tokens kept free for the reply (= max new tokens)
 	summaryChars = 4000  // state summary size when it replaces old history

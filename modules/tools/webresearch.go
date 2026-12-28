@@ -94,7 +94,7 @@ func (t *Tools) webSearch(ctx context.Context, query string, limit int) Result {
 		out["status"] = "no_results"
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
-	return Result{Out: string(b), Input: query}
+	return Result{Out: string(b), Input: query, Ran: true}
 }
 
 func (t *Tools) webOpen(ctx context.Context, rawURL, question string) Result {
@@ -154,7 +154,7 @@ func (t *Tools) webOpen(ctx context.Context, rawURL, question string) Result {
 		"error":          saved.Error,
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
-	return Result{Out: string(b), Input: rawURL}
+	return Result{Out: string(b), Input: rawURL, Ran: true}
 }
 
 func (t *Tools) webResearch(ctx context.Context, question, technology, version, feature, gap string, maxQueries, maxPages int) Result {
@@ -303,7 +303,7 @@ func (t *Tools) webResearch(ctx context.Context, question, technology, version, 
 		"warning":         "Public research only. Findings are hypotheses/supporting intel, not confirmed target vulnerabilities.",
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
-	return Result{Out: string(b), Input: question}
+	return Result{Out: string(b), Input: question, Ran: true}
 }
 
 func (t *Tools) webIntel(limit int) Result {

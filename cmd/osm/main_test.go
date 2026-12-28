@@ -397,6 +397,118 @@ func TestConversationalChatWithoutTarget(t *testing.T) {
 	}
 }
 
+func TestConversationalChatUsesPublicResearchTools(t *testing.T) {
+	var mu sync.Mutex
+	modelCalls, searchCalls := 0, 0
+	var sawToolSchema, sawToolResult, sawSmallBudget bool
+	toolResultHits := 0
+	searchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		searchCalls++
+		mu.Unlock()
+		if r.URL.Query().Get("q") == "" {
+			t.Error("web search query was empty")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"NVD PHP result 1","url":"https://nvd.nist.gov/example/1","content":"PHP 5 CVE 1"},{"title":"NVD PHP result 2","url":"https://nvd.nist.gov/example/2","content":"PHP 5 CVE 2"},{"title":"NVD PHP result 3","url":"https://nvd.nist.gov/example/3","content":"PHP 5 CVE 3"},{"title":"NVD PHP result 4","url":"https://nvd.nist.gov/example/4","content":"PHP 5 CVE 4"}]}`))
+	}))
+	defer searchSrv.Close()
+
+	modelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Tools     []map[string]any `json:"tools"`
+			MaxTokens int              `json:"max_tokens"`
+			Messages  []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode model request: %v", err)
+		}
+		mu.Lock()
+		modelCalls++
+		callNum := modelCalls
+		if len(request.Tools) > 0 {
+			sawToolSchema = true
+		}
+		if request.MaxTokens > 0 && request.MaxTokens <= 512 {
+			sawSmallBudget = true
+		}
+		for _, message := range request.Messages {
+			if message.Role == "tool" && strings.Contains(message.Content, "nvd.nist.gov") {
+				sawToolResult = true
+				var result struct {
+					Hits []any `json:"hits"`
+				}
+				if err := json.Unmarshal([]byte(message.Content), &result); err == nil {
+					toolResultHits = len(result.Hits)
+				}
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if callNum%2 == 1 {
+			response := map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant", "content": "",
+					"tool_calls": []any{map[string]any{
+						"id": "search-" + fmt.Sprint(callNum), "type": "function",
+						"function": map[string]any{"name": "web_search", "arguments": `{"query":"PHP 5 CVEs NVD"}`},
+					}},
+				}}},
+				"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 3},
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				t.Errorf("encode model tool response: %v", err)
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"I searched public results. NVD is a starting point: https://nvd.nist.gov/vuln/search/results?query=PHP+5"}}],"usage":{"prompt_tokens":40,"completion_tokens":18}}`))
+	}))
+	defer modelSrv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = modelSrv.URL + "/v1"
+	cfg.Providers["local"] = p
+	cfg.WebResearch.SearxNGEndpoint = searchSrv.URL
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var outBuf bytes.Buffer
+	app := NewApp(cfg, cfgPath, filepath.Join(tmpDir, "runs"), NewUI(&outBuf))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	app.StartChat(ctx, "Can you search for CVEs affecting PHP 5?")
+	if !strings.Contains(outBuf.String(), "nvd.nist.gov") {
+		t.Fatalf("chat answer did not include the source returned by web search: %s", outBuf.String())
+	}
+	if len(app.chatMsgs) < 5 {
+		t.Fatalf("expected chat history to retain the tool call and result, got %d messages", len(app.chatMsgs))
+	}
+
+	outBuf.Reset()
+	app.HandleInput(ctx, "/btw look up PHP 5 CVEs")
+	if !strings.Contains(outBuf.String(), "nvd.nist.gov") {
+		t.Fatalf("/btw answer did not include the source returned by web search: %s", outBuf.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if modelCalls != 4 || searchCalls != 2 {
+		t.Fatalf("model calls=%d, search calls=%d; want 4 and 2", modelCalls, searchCalls)
+	}
+	if !sawToolSchema || !sawToolResult || toolResultHits != 3 || !sawSmallBudget {
+		t.Fatalf("model did not receive bounded public research data (schema=%v result=%v hits=%d budget=%v)", sawToolSchema, sawToolResult, toolResultHits, sawSmallBudget)
+	}
+}
+
 func TestNewSlashCommands(t *testing.T) {
 	cfg := config.DefaultConfig()
 	tmpDir := t.TempDir()

@@ -13,7 +13,7 @@ import (
 
 const (
 	DefaultTimeout        = 30 * time.Second
-	DefaultMaxTimeout     = 5 * time.Minute
+	DefaultMaxTimeout     = 2 * time.Hour
 	DefaultBackgroundCap  = 2 * time.Hour
 	DefaultMaxStreamBytes = 32 * 1024
 	DefaultHardCapBytes   = 8 << 20

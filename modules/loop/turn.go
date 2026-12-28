@@ -134,10 +134,22 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			schema = nil
 		}
 		msgs = e.withRenderedContext(msgs)
-		rep, err := e.Model.Chat(ctx, msgs, schema, p)
-		if err != nil && ctx.Err() == nil && overflowRE.MatchString(err.Error()) {
-			msgs, lastTotal, since = e.compact(msgs, false), 0, 0
+		var rep model.Reply
+		var err error
+		toolSchemaRetries := 0
+		for {
 			rep, err = e.Model.Chat(ctx, msgs, schema, p)
+			if err != nil && ctx.Err() == nil && overflowRE.MatchString(err.Error()) {
+				msgs, lastTotal, since = e.compact(msgs, false), 0, 0
+				rep, err = e.Model.Chat(ctx, msgs, schema, p)
+			}
+			if err != nil && ctx.Err() == nil && toolSchemaRetries == 0 && rejectedUnknownTool(err) {
+				toolSchemaRetries++
+				e.note("[agent] model requested an unadvertised tool; retrying with the available OSM tools")
+				msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] The previous request was rejected because it called a tool that is not in the tool list for this step. Use only the tools shown in the current request. To run curl, wget, nmap, or another installed command, use os_exec with the full command in its command field. For a direct HTTP request, use http_request if it is available."})
+				continue
+			}
+			break
 		}
 		if err != nil {
 			if ctx.Err() != nil {
