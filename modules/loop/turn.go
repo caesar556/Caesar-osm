@@ -189,6 +189,12 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 					continue
 				}
 				if hasLimit || model.IsRateLimitText(err.Error()) {
+					// A rate-limited primary should not burn the whole patience
+					// budget before the configured fallback executor is tried.
+					if fb, ok := e.fallbackExecutorReply(ctx, msgs, schema, p); ok {
+						rep, err = fb, nil
+						break
+					}
 					// Keep waiting out per-minute windows inside the patience budget
 					// instead of failing the investigation once compaction is exhausted.
 					wait := max(wait, rlBackoff)
@@ -208,6 +214,15 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 						rateWaits++
 						continue
 					}
+				}
+			}
+			// The active executor client failed terminally for this step. The
+			// configured role gateway may hold a fallback executor provider; use
+			// it once so a persistent primary outage (for example an exhausted
+			// provider quota) degrades the run instead of ending it.
+			if err != nil && ctx.Err() == nil {
+				if fb, ok := e.fallbackExecutorReply(ctx, msgs, schema, p); ok {
+					rep, err = fb, nil
 				}
 			}
 			if err != nil && ctx.Err() == nil && toolSchemaRetries == 0 && rejectedUnknownTool(err) {
@@ -429,4 +444,40 @@ func (e *Engine) Schema() json.RawMessage {
 		base += ", " + delegateSchema(e.Cfg.Agents)
 	}
 	return json.RawMessage(base + "]")
+}
+
+// fallbackExecutorReply completes one executor step through the configured role
+// gateway's executor provider. When the executor provider is a FallbackProvider,
+// only the secondary is tried so a primary that is rate-limited does not block
+// the step again. This lets a persistent primary outage (rate limit or quota
+// exhaustion) degrade the run to the secondary instead of ending the investigation.
+func (e *Engine) fallbackExecutorReply(ctx context.Context, msgs []model.Msg, schema json.RawMessage, p model.Params) (model.Reply, bool) {
+	if e == nil || e.Gateway == nil {
+		return model.Reply{}, false
+	}
+	prov := e.Gateway.For(model.RoleExecutor)
+	if prov == nil {
+		return model.Reply{}, false
+	}
+	// If the executor is a FallbackProvider (primary + secondary), call only the
+	// secondary so a rate-limited primary doesn't block this step a second time.
+	if fp, ok := prov.(*model.FallbackProvider); ok {
+		if fp == nil || fp.Secondary == nil {
+			return model.Reply{}, false
+		}
+		rep, err := fp.Secondary.Complete(ctx, msgs, schema, p)
+		if err != nil {
+			return model.Reply{}, false
+		}
+		e.markTokens(rep.PromptTokens + rep.GenTokens)
+		e.note("[agent] primary executor provider failed; completed this step through the configured role fallback")
+		return rep, true
+	}
+	rep, err := prov.Complete(ctx, msgs, schema, p)
+	if err != nil {
+		return model.Reply{}, false
+	}
+	e.markTokens(rep.PromptTokens + rep.GenTokens)
+	e.note("[agent] primary executor provider failed; completed this step through the configured role fallback")
+	return rep, true
 }

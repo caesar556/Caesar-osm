@@ -72,6 +72,9 @@ var (
 	msfOptNameRE  = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 	msfSearchLine = regexp.MustCompile(`^\s*\d+\s+(\S+)\s+\S*\s*(\S*)\s*(.*)$`)
 	msfCVE        = regexp.MustCompile(`(?i)CVE-\d{4}-\d{4,}`)
+	// msfconsole embeds ANSI escape sequences even when stdout is not a TTY
+	// (highlight matching terms). Strip them before parsing.
+	msfANSI = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 )
 
 // DetectMetasploit checks whether msfconsole is available on the runtime host.
@@ -235,7 +238,7 @@ func SearchModules(ctx context.Context, query, cve, targetOS, targetArch string)
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("msfconsole search failed: %w", err)
 	}
-	mods := parseSearchOutput(string(out))
+	mods := parseSearchOutput(msfANSI.ReplaceAllString(string(out), ""))
 	var compatible []MetasploitModule
 	for _, m := range mods {
 		if CheckCompatibility(&m, targetOS, targetArch) {
@@ -259,7 +262,7 @@ func GetModuleMetadata(ctx context.Context, id string) (*MetasploitModule, error
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("msfconsole info failed: %w", err)
 	}
-	m := parseInfoOutput(id, string(out))
+	m := parseInfoOutput(id, msfANSI.ReplaceAllString(string(out), ""))
 	return &m, nil
 }
 

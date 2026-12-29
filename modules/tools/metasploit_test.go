@@ -159,3 +159,31 @@ func TestMetasploitGroupLoadAndRegistry(t *testing.T) {
 	}
 	_ = scope.Scope{}
 }
+
+// TestParseSearchOutputStripsANSI verifies that ANSI escape codes embedded
+// by msfconsole in search results are stripped before module ID validation,
+// so the vsftpd_234_backdoor module is found even when the terminal emits
+// colour sequences like \x1b[45mvsftpd\x1b[0m_234_backdoor.
+func TestParseSearchOutputStripsANSI(t *testing.T) {
+	raw := "\x1b[0m\nMatching Modules\n================\n\n" +
+		"   #  Full Name                             Disclosure Date  Rank       Check  Name\n" +
+		"   -  ---------                             ---------------  ----       -----  ----\n" +
+		"   0  auxiliary/dos/ftp/\x1b[45mvsftpd\x1b[0m_232          2011-02-03       normal     Yes    \x1b[45mVSFTPD\x1b[0m 2.3.2 and Earlier STAT Denial of Service\n" +
+		"   1  exploit/unix/ftp/\x1b[45mvsftpd\x1b[0m_234_backdoor  2011-07-03       \x1b[32mexcellent\x1b[0m  Yes    \x1b[45mVSFTPD\x1b[0m 2.3.4 Backdoor Command Execution\n" +
+		"\n\x1b[0m"
+
+	stripped := msfANSI.ReplaceAllString(raw, "")
+	mods := parseSearchOutput(stripped)
+	if len(mods) != 2 {
+		t.Fatalf("expected 2 modules, got %d: %+v", len(mods), mods)
+	}
+	found := false
+	for _, m := range mods {
+		if m.ID == "exploit/unix/ftp/vsftpd_234_backdoor" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("vsftpd_234_backdoor not found in parsed output: %+v", mods)
+	}
+}

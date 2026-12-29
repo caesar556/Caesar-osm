@@ -64,13 +64,14 @@ func multiToolCallJSON(calls ...struct {
 }
 
 type unitRig struct {
-	eng   *Engine
-	fake  *fakeModel
-	dir   string
-	run   string
-	log   bytes.Buffer
-	state *blackboard.State
-	kill  string
+	eng     *Engine
+	fake    *fakeModel
+	srvURL  string
+	dir     string
+	run     string
+	log     bytes.Buffer
+	state   *blackboard.State
+	kill    string
 }
 
 func newUnitRig(t *testing.T, replies ...string) *unitRig {
@@ -83,6 +84,7 @@ func newUnitRig(t *testing.T, replies ...string) *unitRig {
 	r.kill = filepath.Join(r.run, "KILL")
 	srv := httptest.NewServer(r.fake)
 	t.Cleanup(srv.Close)
+	r.srvURL = srv.URL
 
 	sc, _ := scope.Parse("127.0.0.0/8,::1,localhost")
 	al, err := audit.Open(filepath.Join(r.run, "audit.jsonl"), r.kill)
@@ -175,6 +177,39 @@ func TestUnit_SolveWithRegisteredToolAndEvidenceGate(t *testing.T) {
 		if !strings.Contains(string(auditBytes), kind) {
 			t.Fatalf("missing %s in audit.jsonl:\n%s", kind, string(auditBytes))
 		}
+	}
+}
+
+func TestUnit_ExecutorFailureFallsBackToRoleGateway(t *testing.T) {
+	r := newUnitRig(t,
+		toolCallJSON("c1", "secret_tool", map[string]any{"key": "flag"}),
+		answer("The flag is OSM{unit_proof}"),
+	)
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"primary executor unavailable"}}`))
+	}))
+	t.Cleanup(dead.Close)
+	r.eng.Model = &model.Client{URL: dead.URL}
+	r.eng.Gateway = &model.RoleGateway{Providers: map[string]model.Provider{
+		model.RoleExecutor: &model.ClientProvider{
+			Client: &model.Client{URL: r.srvURL},
+			Caps:   model.Capabilities{ContextTokens: 16384, NativeToolCalling: true},
+		},
+	}}
+	status, err := r.eng.Run(context.Background())
+	if err != nil || status != "solved" {
+		t.Fatalf("status=%q err=%v\n%s", status, err, r.log.String())
+	}
+	if !strings.Contains(r.log.String(), "configured role fallback") {
+		t.Fatalf("expected an explicit fallback note in the run log:\n%s", r.log.String())
+	}
+	loaded, err := blackboard.Load(filepath.Join(r.run, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Findings()) != 1 || loaded.Findings()[0].Claim != "OSM{unit_proof}" {
+		t.Fatalf("fallback reply was not gated into findings: %+v", loaded.Findings())
 	}
 }
 

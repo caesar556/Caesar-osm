@@ -98,7 +98,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			// Network-capable tool calls fail closed inside Box when the scoped
 			// network namespace cannot be started. Never silently use host networking.
 			Policy:  pol,
-			Timeout: 2 * time.Minute,
+			Timeout: 5 * time.Minute,
 		},
 		Plan:              a.planMode,
 		MaxConcurrent:     4,
