@@ -136,6 +136,18 @@ func groupOf(tool string) string {
 
 func (t *Tools) Loaded(name string) bool { return slices.Contains(t.loaded, name) }
 
+// AnyLoaded reports whether any of the named tools is loaded, so callers can
+// tell an explicitly requested surface (which must stay advertised) from one
+// that is merely registered.
+func (t *Tools) AnyLoaded(names map[string]bool) bool {
+	for _, n := range t.loaded {
+		if names[n] {
+			return true
+		}
+	}
+	return false
+}
+
 // NotLoaded: what the model sees when it calls a group's tool before loading the group; "" otherwise.
 func (t *Tools) NotLoaded(name string) string {
 	if g := groupOf(name); g != "" && !t.Loaded(name) {

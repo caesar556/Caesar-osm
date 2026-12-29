@@ -94,6 +94,21 @@ type RenderedContext struct {
 	Truncated       bool   `json:"truncated"`
 }
 
+// promptFloor is the least rendered-snapshot budget, in tokens, once a TPM
+// limit tries to shrink it: below this the model loses the leads and recent
+// tool results it needs, which costs more steps than the tokens saved.
+const promptFloor = 1024
+
+// retryFloorTokens is the snapshot budget for one overflow retry: tighter than
+// the TPM floor so the retry request is observably smaller, still large enough
+// to keep the objective, coverage state and the newest tool output.
+const retryFloorTokens = 640
+
+// recentOutChars bounds each tool-output excerpt inside the rendered snapshot,
+// so one verbose scanner result cannot crowd the leads and findings out. It
+// matches the per-tool output cap the conversation itself applies.
+const recentOutChars = 3000
+
 // ContextBuilder builds a priority-ordered prompt from current engagement state.
 type ContextBuilder interface {
 	Render(st *blackboard.State, cov *coverage.Matrix, g *attackgraph.Graph, budget ContextBudget) (RenderedContext, error)
@@ -128,6 +143,11 @@ func (PriorityContextBuilder) Render(
 		budget.KeepOutputs = 0 // a live conversation already contains its tool outputs
 	} else if budget.KeepOutputs == 0 {
 		budget.KeepOutputs = keepOutputs
+	}
+	// A TPM-sized snapshot keeps one newest output instead of two, so the
+	// priority sections (objective, leads, findings) keep their room.
+	if budget.MaxPromptTokens > 0 && budget.MaxPromptTokens < 4096 {
+		budget.KeepOutputs = 1
 	}
 	if budget.SummaryChars <= 0 {
 		budget.SummaryChars = summaryChars
@@ -188,7 +208,11 @@ func (PriorityContextBuilder) Render(
 			var eb strings.Builder
 			eb.WriteString("## Recent Tool Outputs\n")
 			for _, ex := range execs[start:] {
-				fmt.Fprintf(&eb, "- [%s] %s(%s) ran=%v\n%s\n", ex.ID, ex.Tool, ex.Input, ex.Ran, strings.TrimSpace(ex.Out))
+				out := strings.TrimSpace(ex.Out)
+				if r := []rune(out); len(r) > recentOutChars {
+					out = string(r[:recentOutChars]) + " …"
+				}
+				fmt.Fprintf(&eb, "- [%s] %s(%s) ran=%v\n%s\n", ex.ID, ex.Tool, ex.Input, ex.Ran, out)
 			}
 			sections = append(sections, strings.TrimSpace(eb.String()))
 		}
@@ -252,10 +276,24 @@ func (e *Engine) EffectiveContextBudget() ContextBudget {
 			}
 		}
 	}
+	e.schemaMu.Lock()
+	shrunk := e.snapShrink
+	e.schemaMu.Unlock()
+	if shrunk {
+		// An overflow retry asks for the smallest prompt that still keeps the
+		// objective, coverage state and the newest tool output: the retry floor.
+		if ctxTokens <= 0 || retryFloorTokens < ctxTokens {
+			ctxTokens = retryFloorTokens
+		}
+		return DefaultContextBudget(ctxTokens, e.Cfg.Reply)
+	}
 	if limit, _ := e.rateLimit(); limit > 0 {
-		// A small per-minute TPM budget is tighter than the context window:
-		// keep the rendered state snapshot within the room left for the prompt.
-		room := max(512, limit-max(e.reply(), 256))
+		// A per-minute token budget that is smaller than the context window can
+		// still bind one request, so the rendered snapshot stays inside the room
+		// the provider can actually take. The window itself governs by default,
+		// and the snapshot never shrinks below a floor that would erase the open
+		// leads and findings the model needs to continue the investigation.
+		room := max(promptFloor, limit-max(e.reply(), 256))
 		if ctxTokens <= 0 || room < ctxTokens {
 			ctxTokens = room
 		}

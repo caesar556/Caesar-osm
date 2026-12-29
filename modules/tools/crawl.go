@@ -17,16 +17,27 @@ import (
 const (
 	crawlPages   = 15
 	crawlSeconds = 90
+	// crawlCallsShown bounds the request log inside one browser crawl's answer.
+	crawlCallsShown = 40
 )
 
 // verb: a link that says it changes something, whatever its address: "Delete", "Log out".
 const verb = `(?i)^\W*` + drasticWord + `\b`
 
+// crawlMost bounds what a bulk crawl takes on: hosts per katana run.
+const crawlMost = 200
+
+// bulkCrawlSeconds bounds one bulk crawl run inside the sandbox.
+const bulkCrawlSeconds = 8 * time.Minute
+
+// bulkRate is katana's default requests-per-second when the program set none.
+const bulkRate = 15
+
 func crawlSchema(who string) []string {
 	if _, err := Browser(); err != nil {
 		return nil
 	}
-	return []string{`{"type": "function", "function": {"name": "crawl", "description": "Open the app in a real browser, logged in as account (` + who + `), follow its links (up to ` + fmt.Sprint(crawlPages) + ` pages) and list every address its pages and scripts ask for, with forms. It only reads. Call it once early in a hunt, with the full absolute http(s) start URL copied from the in-scope target; do not pass a relative path.", "parameters": {"type": "object", "properties": {"account": {"type": "string"}, "url": {"type": "string", "description": "Full absolute http(s) URL, including host and port; never a relative path"}}, "required": ["account", "url"]}}}`}
+	return []string{`{"type": "function", "function": {"name": "crawl", "description": "Open the app in a real browser, logged in as account (` + who + `), follow its links (up to ` + fmt.Sprint(crawlPages) + ` pages) and list every address its pages and scripts ask for, with forms. It only reads. Call it once early in a hunt, with the full absolute http(s) start URL copied from the in-scope target; do not pass a relative path. For a target with many in-scope hosts, pass targets instead: a bulk crawl (katana) of the whole list at once, endpoints summarized and saved to a file, one call instead of one crawl per host.", "parameters": {"type": "object", "properties": {"account": {"type": "string"}, "url": {"type": "string", "description": "Full absolute http(s) URL, including host and port; never a relative path"}, "targets": {"type": "string", "description": "Bulk mode: a list file such as ~/recon-targets.txt, or hosts and full URLs with spaces between. Only in-scope hosts are crawled; leave url empty"}}, "required": ["account"]}}}`}
 }
 
 // crawlOpts: what browser.py needs to open pages and only read.
@@ -44,7 +55,10 @@ func (t *Tools) crawlOpts(box Box, pages, seconds int) map[string]any {
 		"path": pathRE.String(), "api": apiRE.String(), "asset": assetRE.String()}
 }
 
-func (t *Tools) crawl(ctx context.Context, name, rawURL string) Result {
+func (t *Tools) crawl(ctx context.Context, name, rawURL, targets string) Result {
+	if strings.TrimSpace(targets) != "" {
+		return t.crawlBulk(ctx, name, targets)
+	}
 	rawURL = tidy.Replace(rawURL)
 	in := "GET " + rawURL + " as " + name + ", and the pages it links to, in a browser"
 	a, err := t.login(name, rawURL)
@@ -59,14 +73,18 @@ func (t *Tools) crawl(ctx context.Context, name, rawURL string) Result {
 		return r
 	}
 	start := time.Now()
-	first, code := t.fetch(ctx, a, "GET", rawURL, "") // renews a login that ran out
-	if code != 0 {
-		return Result{Input: in, Ran: true, Exit: code, Took: time.Since(start), Out: "the page didn't answer: " + t.Box.Limit(first, 0)}
+	// The pre-fetch only renews an expired login; an anonymous crawl would just
+	// request the same page twice, once here and once in the browser.
+	if len(a.Headers) > 0 {
+		first, code := t.fetch(ctx, a, "GET", rawURL, "")
+		if code != 0 {
+			return Result{Input: in, Ran: true, Exit: code, Took: time.Since(start), Out: "the page didn't answer: " + t.Box.Limit(first, 0)}
+		}
+		if t.stopped(rawURL) {
+			return Result{Input: in, Ran: true, Took: time.Since(start), Out: "the start page answered HTTP " + status(first)}
+		}
+		a, _ = t.current(a)
 	}
-	if t.stopped(rawURL) {
-		return Result{Input: in, Ran: true, Took: time.Since(start), Out: "the start page answered HTTP " + status(first)}
-	}
-	a, _ = t.current(a)
 	headers, cookies := browserLogin(a.Headers)
 	_, more := browserLogin(t.Extra.Headers)
 	box := t.box()
@@ -93,11 +111,21 @@ func (t *Tools) crawl(ctx context.Context, name, rawURL string) Result {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d pages opened, %d more linked. Addresses the app asked for:\n", len(got.Pages), len(got.Left))
-	for _, c := range got.Calls {
+	// The request log is the least decision-relevant part and the longest on a
+	// real app: bound it, and put forms, API addresses and held-back requests
+	// first so the output cap cannot cut them off.
+	calls := got.Calls
+	if len(calls) > crawlCallsShown {
+		calls = calls[:crawlCallsShown:crawlCallsShown]
+	}
+	for _, c := range calls {
 		u, st := fmt.Sprint(c[0]), fmt.Sprint(c[1])
 		fmt.Fprintf(&b, "%s  %s %s\n", u, name, st)
 		// the guard learns of refusals as if osm had sent these itself
 		t.observe(ctx, a, "GET", u, "", "HTTP/1.1 "+st+"\n\n")
+	}
+	if left := len(got.Calls) - len(calls); left > 0 {
+		fmt.Fprintf(&b, "… %d more requests asked for\n", left)
 	}
 	t.tooFast("HTTP/1.1 " + got.Stop + "\n\n")
 	list := func(title string, l []string) {
@@ -115,10 +143,10 @@ func (t *Tools) crawl(ctx context.Context, name, rawURL string) Result {
 	for _, u := range got.Unsent {
 		unsent = append(unsent, strings.TrimSpace(fmt.Sprintf("%v %v %v", u[0], u[1], u[2])))
 	}
-	list("Linked, not opened", got.Left)
-	list("API addresses in the scripts it loaded", got.API)
 	list("Forms", forms)
+	list("API addresses in the scripts it loaded", got.API)
 	list("Held back, as these may change something", unsent)
+	list("Linked, not opened", got.Left)
 	if got.Stop != "" {
 		b.WriteString("\n(the crawl ended early: the target answered HTTP " + got.Stop + ")\n")
 	}

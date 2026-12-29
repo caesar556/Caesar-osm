@@ -73,6 +73,7 @@ type DefaultSupervisor struct {
 	seen          map[string]string // fetch/read key -> first output, for the same-target nudge
 	targetFails   map[string]int    // target key -> consecutive failure/empty count
 	hangs         map[string]int    // command/tool signature -> hang/timeout count
+	effectDone    map[string]bool   // effect keys already run this attempt
 	hinted        bool              // the learned-lessons discovery nudge fired this job
 }
 
@@ -112,6 +113,7 @@ func (s *DefaultSupervisor) NewAttempt() {
 	s.seen = map[string]string{}
 	s.targetFails = map[string]int{}
 	s.hangs = map[string]int{}
+	s.effectDone = map[string]bool{}
 }
 
 // NewJob starts a fresh job (one chat message): the per-attempt state and the caps both reset.
@@ -235,6 +237,25 @@ func supSignature(name, args string) (sig string, isShell bool) {
 	}
 }
 
+// effectSignature keys a call by what it does to the target, not by its whole
+// argument JSON: two crawls of the same page, one with an account named and
+// one without, are one effect, and running both only spends time and requests.
+func effectSignature(name, args string) string {
+	var a map[string]any
+	if json.Unmarshal([]byte(args), &a) != nil {
+		return ""
+	}
+	switch name {
+	case "crawl":
+		if targets, _ := a["targets"].(string); strings.TrimSpace(targets) != "" {
+			return name + "\x00bulk\x00" + strings.Fields(targets)[0]
+		}
+		u, _ := a["url"].(string)
+		return name + "\x00" + strings.TrimSpace(u)
+	}
+	return ""
+}
+
 func isPollingTool(name, args string) bool {
 	if name == "job_check" {
 		return true
@@ -276,6 +297,21 @@ func (s *DefaultSupervisor) Before(name, args string) string {
 
 	c, bg := supCommand(name, args)
 	sig, isShell := supSignature(name, args)
+	eff := effectSignature(name, args)
+
+	// An effect seen once this attempt is not worth a second identical target
+	// request, whatever the argument spelling that produced it.
+	if eff != "" {
+		if s.effectDone == nil {
+			s.effectDone = map[string]bool{}
+		}
+		if s.effectDone[eff] {
+			s.Blocked++
+			return fmt.Sprintf("(not run: this crawls the same target as an earlier call in this reply, whose result is already above. "+
+				"Use its result, or crawl another page, or pass targets for a bulk crawl of the whole host list.)")
+		}
+		s.effectDone[eff] = true
+	}
 
 	// Check structured failure memory: block identical operations that failed
 	// repeatedly without new evidence. This persists across NewAttempt() resets.

@@ -49,6 +49,11 @@ func (e *Engine) prepCall(ctx context.Context, c tools.Call) (out string, run bo
 }
 
 func (e *Engine) runExec(ctx context.Context, c tools.Call) (r tools.Result, out string) {
+	if phaseExploitTools[c.Name] {
+		e.schemaMu.Lock()
+		e.exploitSeen = true
+		e.schemaMu.Unlock()
+	}
 	if live := e.Cfg.Live; live != nil {
 		ctx = tools.WithLive(ctx, func() io.WriteCloser { return live(c) })
 	}
@@ -103,34 +108,26 @@ func (e *Engine) recordCall(c tools.Call, r tools.Result, out string) string {
 	out, _ = e.sup().After(c.Name, c.Args, out)
 	e.emit(Event{Kind: "tool", Tool: c.Name, Args: c.Args, Out: out, Result: r})
 	if e.Planner != nil {
-		res, err := e.Planner.PlannerSnapshot(context.Background(), e.Cfg.AttackPath.Normalize())
-		if err != nil {
-			e.note("[planner] %v", err)
-		} else {
-			ap := res.Snapshot
-			if ap.Enabled && ap.Discovered > 0 && len(ap.Results) > 0 {
-				top := ap.Results[0]
-				var alignment AttackPathAlignment
-				if res.EvaluateAlignment != nil {
-					alignment = res.EvaluateAlignment(c.Name, c.Args, r.Input)
-				}
-				_ = e.auditWrite("attack_path_decision", map[string]any{
-					"tool":               c.Name,
-					"top_recommendation": top.Reviewer.Recommendation,
-					"top_score":          top.Score,
-					"top_valid":          top.Valid,
-					"top_path":           top.Candidate.Path,
-					"discovered_paths":   ap.Discovered,
-					"graph_nodes":        ap.GraphNodes,
-					"graph_edges":        ap.GraphEdges,
-					"alignment":          alignment.Relation,
-					"aligned":            alignment.Aligned,
-					"matched_paths":      alignment.MatchedPaths,
-					"matched_nodes":      alignment.MatchedNodes,
-					"alignment_reason":   alignment.Reason,
-					"note":               "planner guidance recorded; model-selected action was not forced by planner",
-				})
-			}
+		ap, enabled := e.cachedPlannerSnapshot()
+		if enabled && ap.Discovered > 0 && len(ap.Results) > 0 {
+			top := ap.Results[0]
+			alignment := e.plannerAlignment(c.Name, c.Args, r.Input)
+			_ = e.auditWrite("attack_path_decision", map[string]any{
+				"tool":               c.Name,
+				"top_recommendation": top.Reviewer.Recommendation,
+				"top_score":          top.Score,
+				"top_valid":          top.Valid,
+				"top_path":           top.Candidate.Path,
+				"discovered_paths":   ap.Discovered,
+				"graph_nodes":        ap.GraphNodes,
+				"graph_edges":        ap.GraphEdges,
+				"alignment":          alignment.Relation,
+				"aligned":            alignment.Aligned,
+				"matched_paths":      alignment.MatchedPaths,
+				"matched_nodes":      alignment.MatchedNodes,
+				"alignment_reason":   alignment.Reason,
+				"note":               "planner guidance recorded; model-selected action was not forced by planner",
+			})
 		}
 	}
 	return out
@@ -246,6 +243,53 @@ func (e *Engine) setTasks(args string) tools.Result {
 	}
 	e.State.SetTasks(a.Items)
 	return tools.Result{Out: cmp.Or(e.State.TaskList(), "task list cleared"), Input: args}
+}
+
+// shrinkPrompt answers a genuine prompt overflow with the least context loss:
+// first the bounded pass that cuts old tool outputs to their heads (the newest
+// stay whole), and only when that cannot free the window does it fall back to
+// the state summary, keeping the newest assistant turn. It never drops the
+// conversation to the task line alone: accumulated tool results, findings and
+// decisions must survive rate limits and overflow retries alike.
+func (e *Engine) shrinkPrompt(msgs []model.Msg) ([]model.Msg, int, int) {
+	need := max(charsTokens(chars(msgs))+e.reply()+1-min(e.Cfg.Ctx, 1<<30), 1)
+	if e.Cfg.Ctx > 0 {
+		if c, n := clearOld(msgs, need); n > 0 {
+			return pruneOldReasoning(c), 0, 0
+		}
+	}
+	keep := e.compact(msgs, true)
+	e.schemaMu.Lock()
+	e.snapShrink = true
+	e.schemaMu.Unlock()
+	return pruneOldReasoning(keep), 0, 0
+}
+
+// pruneOldReasoning drops the reasoning field of every assistant message but
+// the newest two. Providers that bill replayed thinking would otherwise carry
+// thousands of dead tokens for the rest of the investigation; the newest
+// reasoning stays so the model can continue its own chain of thought.
+func pruneOldReasoning(msgs []model.Msg) []model.Msg {
+	last := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			last = i
+			break
+		}
+	}
+	if last < 0 {
+		return msgs
+	}
+	kept := 0
+	for i := last; i >= 0; i-- {
+		if msgs[i].Role != "assistant" || msgs[i].Reasoning == "" {
+			continue
+		}
+		if kept++; kept > 2 {
+			msgs[i].Reasoning = ""
+		}
+	}
+	return msgs
 }
 
 func (e *Engine) compact(msgs []model.Msg, keepLast bool) []model.Msg {

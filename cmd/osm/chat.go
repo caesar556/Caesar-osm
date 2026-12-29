@@ -71,9 +71,13 @@ func (a *App) StartChat(ctx context.Context, input string) {
 	msgs := make([]model.Msg, len(a.chatMsgs))
 	copy(msgs, a.chatMsgs)
 	effort := cmp.Or(a.effortOverride, execCfg.Effort, "medium")
-	maxTok := execCfg.MaxTokens
+	// Use the provider's resolved MaxOutputTokens as the ceiling for chat turns.
+	maxTok := gw.For(model.RoleExecutor).Capabilities().MaxOutputTokens
+	if maxTok <= 0 || (execCfg.MaxTokens > 0 && execCfg.MaxTokens < maxTok) {
+		maxTok = execCfg.MaxTokens // respect explicit user setting
+	}
 	if maxTok <= 0 {
-		maxTok = 2048
+		maxTok = 4096 // safe default: enough for a conversational reply
 	}
 	a.mu.Unlock()
 
@@ -155,9 +159,14 @@ func (a *App) runBTW(ctx context.Context, question string) {
 		msgs = append(msgs, a.chatMsgs[start:]...)
 	}
 	msgs = append(msgs, model.Msg{Role: "user", Content: question})
-	maxTok := execCfg.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 1024
+	// btw turns are low-effort, conversational; cap at a generous 2048 or the
+	// provider's known output limit, whichever is smaller.
+	maxTok := gw.For(model.RoleExecutor).Capabilities().MaxOutputTokens
+	if maxTok <= 0 || maxTok > 2048 {
+		maxTok = 2048
+	}
+	if execCfg.MaxTokens > 0 && execCfg.MaxTokens < maxTok {
+		maxTok = execCfg.MaxTokens // explicit user setting wins
 	}
 	a.mu.Unlock()
 
@@ -332,10 +341,14 @@ func (a *App) completeChat(
 		return msgs, "", fmt.Errorf("model provider is unavailable")
 	}
 	// Providers state their budgets only through rate-limit responses; until one
-	// does, the full configured completion allowance goes out (chatAskMessages
-	// trims context, and the cap below shrinks it, once a TPM limit is learned).
+	// does, the full configured completion allowance goes out. Use the provider's
+	// known MaxOutputTokens as the initial ceiling, never the old hardcoded 512.
 	if params.MaxTokens <= 0 {
-		params.MaxTokens = 512
+		if caps := provider.Capabilities(); caps.MaxOutputTokens > 0 {
+			params.MaxTokens = caps.MaxOutputTokens
+		} else {
+			params.MaxTokens = 2048 // safe default for unknown models
+		}
 	}
 	fullBudget := params.MaxTokens
 	applyTPMCap := func() {

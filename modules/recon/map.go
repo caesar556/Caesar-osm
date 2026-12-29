@@ -94,6 +94,13 @@ type Map struct {
 	version uint64
 	mu      sync.Mutex // helpers share the map
 	idx     map[string]*Asset
+
+	// Link lookups and deduplication are indexed: a target with tens of
+	// thousands of discovered hosts must not scan every link per question.
+	linkSet  map[string]bool   // "from|rel|to" -> already recorded
+	fromIdx  map[string][]int  // link indexes by From
+	toIdx    map[string][]int  // link indexes by To
+	hostApex map[string]int    // apex -> hosts added under it, for the per-domain cap
 }
 
 const (
@@ -301,7 +308,64 @@ func openPath(path string, _ bool) (*Map, error) {
 	}
 	m.Opened = time.Now().UTC()
 	m.reopen()
+	m.reindex()
 	return m, nil
+}
+
+// reindex rebuilds the link and host-count indexes from the loaded state. mu is held.
+func (m *Map) reindex() {
+	m.linkSet, m.fromIdx, m.toIdx = map[string]bool{}, map[string][]int{}, map[string][]int{}
+	m.hostApex = map[string]int{}
+	for i, l := range m.Links {
+		m.linkSet[l.From+"\x00"+l.Rel+"\x00"+l.To] = true
+		m.fromIdx[l.From] = append(m.fromIdx[l.From], i)
+		m.toIdx[l.To] = append(m.toIdx[l.To], i)
+	}
+	for _, a := range m.Assets {
+		if a != nil && a.Kind == "host" {
+			m.hostApex[Apex(a.Name)]++
+		}
+	}
+}
+
+// ensureIndexes brings the lazily built link and host indexes up when a Map was
+// constructed directly (tests, restored snapshots) instead of opened from disk.
+// mu is held.
+func (m *Map) ensureIndexes() {
+	if m.linkSet != nil && m.hostApex != nil {
+		return
+	}
+	if m.linkSet == nil {
+		m.linkSet = map[string]bool{}
+	}
+	if m.fromIdx == nil {
+		m.fromIdx = map[string][]int{}
+	}
+	if m.toIdx == nil {
+		m.toIdx = map[string][]int{}
+	}
+	if m.hostApex == nil {
+		m.hostApex = map[string]int{}
+		for _, a := range m.Assets {
+			if a != nil && a.Kind == "host" {
+				m.hostApex[Apex(a.Name)]++
+			}
+		}
+	}
+}
+
+// addLink records one relation once, keeping the indexes current. mu is held.
+func (m *Map) addLink(f Fact, step int) {
+	m.ensureIndexes()
+	key := f.From + "\x00" + f.Rel + "\x00" + f.To
+	if m.linkSet[key] {
+		return
+	}
+	m.linkSet[key] = true
+	i := len(m.Links)
+	m.Links = append(m.Links, Link{f.From, f.Rel, f.To, step})
+	m.fromIdx[f.From] = append(m.fromIdx[f.From], i)
+	m.toIdx[f.To] = append(m.toIdx[f.To], i)
 }
 
 // reopen: sources that change every day are asked again after a week.

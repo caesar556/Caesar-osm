@@ -103,7 +103,7 @@ func (t *Tools) call(ctx context.Context, name, args string) Result {
 	if len(t.accountNames()) > 0 || t.Extra != nil && t.Extra.Look && (name == "request_as" || name == "crawl") {
 		switch name {
 		case "crawl":
-			return t.crawl(ctx, str("account"), str("url"))
+			return t.crawl(ctx, str("account"), str("url"), str("targets"))
 		case "request_as":
 			return t.requestAs(ctx, str("account"), str("method"), str("url"), str("body"))
 		case "prove_access":

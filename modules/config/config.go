@@ -426,7 +426,10 @@ func (p ProviderConfig) MaskedKeySummary() string {
 	return "configured (" + raw[:3] + "..." + raw[len(raw)-3:] + ")"
 }
 
-// Capabilities returns the model.Capabilities for this provider.
+// Capabilities returns the model.Capabilities for this provider, using the
+// resolution priority: user config > static catalog > safe default.
+// Provider-reported data (from /models) is not available here; it is applied
+// in BuildGateway when the caller supplies it.
 func (p ProviderConfig) Capabilities() model.Capabilities {
 	boolVal := func(b *bool, def bool) bool {
 		if b == nil {
@@ -434,16 +437,17 @@ func (p ProviderConfig) Capabilities() model.Capabilities {
 		}
 		return *b
 	}
-	ctxTokens := p.ContextTokens
-	if ctxTokens <= 0 {
-		ctxTokens = 32768
-	}
-	return model.Capabilities{
-		ContextTokens:     ctxTokens,
-		NativeToolCalling: boolVal(p.NativeToolCalling, true),
-		Streaming:         boolVal(p.Streaming, true),
-		SupportsReasoning: boolVal(p.SupportsReasoning, true),
-	}
+	return model.ResolveCapabilities(
+		p.ContextTokens, // user-set context window (0 = not set)
+		p.MaxTokens,     // user-set output budget (0 = not set)
+		0,               // no /models data available here
+		p.Model,
+		model.BoolCapabilities{
+			NativeToolCalling: boolVal(p.NativeToolCalling, true),
+			Streaming:         boolVal(p.Streaming, true),
+			SupportsReasoning: boolVal(p.SupportsReasoning, true),
+		},
+	)
 }
 
 // AllKeys returns all resolved non-empty API keys for masking in model requests.
@@ -476,7 +480,24 @@ func (c Config) NewClient(name string, stream func(think bool, text string), bus
 }
 
 // BuildGateway constructs a *model.RoleGateway and the primary executor *model.Client.
+// It resolves model capabilities for each role independently using the full
+// priority order: user config > provider /models data (if available from
+// providerContextMap) > static catalog > safe defaults.
+// providerContextMap maps "providerName/modelID" to the context_length the
+// /models endpoint reported; pass nil when that data is unavailable.
 func (c Config) BuildGateway(stream func(think bool, text string), busy func(why string)) (*model.RoleGateway, *model.Client, ProviderConfig, error) {
+	return c.buildGatewayWithProviderData(stream, busy, nil)
+}
+
+// BuildGatewayWithProviderData is like BuildGateway but lets the caller inject
+// provider-reported context_length values (key: "providerName/modelID", value:
+// context_length from /models). This keeps model capabilities separate from
+// account rate limits.
+func (c Config) BuildGatewayWithProviderData(stream func(think bool, text string), busy func(why string), providerCtxMap map[string]int) (*model.RoleGateway, *model.Client, ProviderConfig, error) {
+	return c.buildGatewayWithProviderData(stream, busy, providerCtxMap)
+}
+
+func (c Config) buildGatewayWithProviderData(stream func(think bool, text string), busy func(why string), providerCtxMap map[string]int) (*model.RoleGateway, *model.Client, ProviderConfig, error) {
 	execName := c.Roles.Executor.Primary
 	if execName == "" {
 		execName = c.ActiveProvider
@@ -484,6 +505,33 @@ func (c Config) BuildGateway(stream func(think bool, text string), busy func(why
 	execClient, execCfg, err := c.NewClient(execName, stream, busy)
 	if err != nil {
 		return nil, nil, ProviderConfig{}, err
+	}
+
+	boolVal := func(b *bool, def bool) bool {
+		if b == nil {
+			return def
+		}
+		return *b
+	}
+
+	// capForProvider resolves the full Capabilities for a named provider,
+	// applying user > provider-reported > catalog > default priority.
+	capForProvider := func(name string, pc ProviderConfig) model.Capabilities {
+		providerCtx := 0
+		if providerCtxMap != nil {
+			providerCtx = providerCtxMap[name+"/"+pc.Model]
+		}
+		return model.ResolveCapabilities(
+			pc.ContextTokens,
+			pc.MaxTokens,
+			providerCtx,
+			pc.Model,
+			model.BoolCapabilities{
+				NativeToolCalling: boolVal(pc.NativeToolCalling, true),
+				Streaming:         boolVal(pc.Streaming, true),
+				SupportsReasoning: boolVal(pc.SupportsReasoning, true),
+			},
+		)
 	}
 
 	buildRole := func(ra RoleAssignment, fallbackDefault string, allowStream bool) (model.Provider, error) {
@@ -499,13 +547,15 @@ func (c Config) BuildGateway(stream func(think bool, text string), busy func(why
 		if err != nil {
 			return nil, err
 		}
-		prim := &model.ClientProvider{Client: pCli, Caps: pCfg.Capabilities()}
+		primCaps := capForProvider(primName, pCfg)
+		prim := &model.ClientProvider{Client: pCli, Caps: primCaps}
 		if ra.Fallback != "" {
 			sCli, sCfg, err := c.NewClient(ra.Fallback, st, busy)
 			if err != nil {
 				return nil, err
 			}
-			sec := &model.ClientProvider{Client: sCli, Caps: sCfg.Capabilities()}
+			secCaps := capForProvider(ra.Fallback, sCfg)
+			sec := &model.ClientProvider{Client: sCli, Caps: secCaps}
 			return &model.FallbackProvider{Primary: prim, Secondary: sec}, nil
 		}
 		return prim, nil

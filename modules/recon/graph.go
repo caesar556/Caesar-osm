@@ -95,14 +95,21 @@ func (m *Map) Linked(name, rel string, back bool) (out []string) {
 }
 
 func (m *Map) linked(name, rel string, back bool) (out []string) {
-	for _, l := range m.Links {
-		if l.Rel != rel {
-			continue
-		}
-		if !back && l.From == name {
-			out = append(out, l.To)
-		} else if back && l.To == name {
-			out = append(out, l.From)
+	m.ensureIndexes()
+	ids := m.fromIdx[name]
+	if back {
+		ids = m.toIdx[name]
+	}
+	for _, i := range ids {
+		if l := m.Links[i]; l.Rel == rel {
+			if back {
+				if l.To != name {
+					continue
+				}
+				out = append(out, l.From)
+			} else if l.From == name {
+				out = append(out, l.To)
+			}
 		}
 	}
 	return out
@@ -147,19 +154,16 @@ func (m *Map) ours(name string) bool {
 
 // add takes one fact in and says whether its asset is new. mu is held (or nobody else has m yet).
 func (m *Map) add(f Fact, source, own string) (*Asset, bool) {
+	m.ensureIndexes()
 	a := m.idx[f.To]
 	fresh := a == nil
 	if fresh {
 		if f.Kind == "host" {
-			n := 0
-			for _, x := range m.Assets {
-				if x.Kind == "host" && strings.HasSuffix(x.Name, "."+Apex(f.To)) {
-					n++
-				}
-			}
-			if n >= maxHosts {
+			apex := Apex(f.To)
+			if m.hostApex[apex] >= maxHosts {
 				return nil, false
 			}
+			m.hostApex[apex]++
 		}
 		scope := ScopeUnknown
 		if own == Seed {
@@ -202,8 +206,8 @@ func (m *Map) Record(tool, input, source, status, out string, facts []Fact) (ste
 		if isNew {
 			news = append(news, a)
 		}
-		if f.From != "" && f.From != f.To && !slices.ContainsFunc(m.Links, func(l Link) bool { return l.From == f.From && l.Rel == f.Rel && l.To == f.To }) {
-			m.Links = append(m.Links, Link{f.From, f.Rel, f.To, step})
+		if f.From != "" && f.From != f.To {
+			m.addLink(f, step)
 		}
 		if !slices.Contains(touched, a) {
 			touched = append(touched, a)

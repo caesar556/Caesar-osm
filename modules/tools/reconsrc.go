@@ -52,7 +52,10 @@ var reconSources = map[string]func(*Tools, context.Context, *recon.Map, string) 
 const (
 	dnsMost   = 20 // names in one dns lookup
 	portsMost = 64 // addresses in one ports lookup
-	factsMost = 400
+	// factsMost caps the facts one lookup records in the map. Link and host
+	// accounting is indexed now, so a large enumeration can name its best few
+	// thousand hosts without quadratic cost; the artifact files keep them all.
+	factsMost = 4000
 )
 
 var (

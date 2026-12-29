@@ -122,9 +122,16 @@ func (e *Engine) ReviewClaim(
 
 	start := time.Now()
 	// Reviewer output must fit a small deterministic JSON response. High
-	// reasoning effort can consume this entire cap before emitting JSON, which
+	// reasoning effort can consume the entire cap before emitting JSON, which
 	// correctly fails closed but makes an otherwise usable reviewer unusable.
-	rep, err := prov.Complete(ctx, []model.Msg{{Role: "user", Content: prompt}}, nil, model.Params{MaxTokens: 2048, Effort: "off"})
+	// Cap at 2048 or the reviewer provider's known MaxOutputTokens, whichever
+	// is smaller (but never less than 256 for the JSON object).
+	reviewerMax := 2048
+	if caps := prov.Capabilities(); caps.MaxOutputTokens > 0 && caps.MaxOutputTokens < reviewerMax {
+		reviewerMax = caps.MaxOutputTokens
+	}
+	reviewerMax = max(reviewerMax, 256)
+	rep, err := prov.Complete(ctx, []model.Msg{{Role: "user", Content: prompt}}, nil, model.Params{MaxTokens: reviewerMax, Effort: "off"})
 	latency := time.Since(start).Milliseconds()
 	if e.Usage != nil {
 		e.Usage.Record(model.RoleReviewer, rep)

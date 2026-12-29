@@ -112,10 +112,37 @@ type Engine struct {
 	slots    chan struct{}
 	logMu    sync.Mutex // helpers report progress too: one event at a time
 	failures *FailureMemory // structured failure memory, persists across attempts and compaction
+
+	apMu    sync.Mutex      // guards the cached attack-path prompt section
+	apCache attackPathCache
+	intelMu sync.Mutex // guards the cached engagement context section
+	intelTk string
+	intelTx string
+	schemaMu     sync.Mutex // guards the phase-filtered tool schema cache
+	schemaKey    string
+	schemaCached json.RawMessage
+	exploitSeen  bool // an exploitation-family tool ran: recon schema phase over
+	snapShrink   bool // an overflow retry wants the smallest sound snapshot
+	graphMu      sync.Mutex // guards incremental graph/planner sync counters
+	graphDone    graphProgress
+	plannerKey   string
+	plannerSnap  AttackPathSnapshot
+	plannerOK    bool
+	plannerAlign func(tool, args, input string) AttackPathAlignment
 }
 
-// overflowRE: a server saying the prompt didn't fit (llama-server "context size", OpenAI "context length" /
-// context_length_exceeded, Anthropic "prompt is too long"), not a timeout's "context deadline exceeded".
+// attackPathCache remembers the last rendered attack-path section keyed by the
+// graph shape, so an unchanged planner result is not re-injected each attempt.
+type attackPathCache struct{ key, text string }
+
+// graphProgress remembers how much of the blackboard the attack graph already
+// holds, so syncing adds only what is new instead of replaying every asset and
+// execution on every tool call.
+type graphProgress struct{ assets, execs, findings int }
+
+// overflowRE is kept for tests and callers that classify raw provider text; the
+// loop itself uses model.PromptReductionNeeded, which never treats a per-minute
+// rate limit as a context overflow.
 var overflowRE = regexp.MustCompile(`(?i)HTTP 413|request too large|context[ _](size|length|window|limit)|too long|too many tokens`)
 
 func rejectedUnknownTool(err error) bool {
@@ -139,6 +166,7 @@ const (
 	huntSteps    = 10    // left when a hunt hears what is open, if it hasn't wanted to end before
 	huntCalls    = 5     // requests with test accounts that make a turn a hunt
 	clearHead    = 200   // chars a cleared output keeps from its start
+	replyFloor   = 512   // least completion allowance once a TPM limit is learned
 )
 
 // estTokens estimates prompt tokens for a run of messages using the same
@@ -298,12 +326,38 @@ func (e *Engine) paceWait(estTokens int) time.Duration {
 }
 
 func (e *Engine) params() model.Params {
-	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: e.reply(), Effort: e.Cfg.Effort, Operation: "investigation"}
+	// Start with the configured reply budget (Cfg.Reply) as the ceiling, then
+	// further constrain by the executor provider's known MaxOutputTokens and by
+	// any learned TPM limit.
+	maxOut := e.reply()
+	if e.Gateway != nil {
+		if p := e.Gateway.For(model.RoleExecutor); p != nil {
+			if m := p.Capabilities().MaxOutputTokens; m > 0 && m < maxOut {
+				maxOut = m
+			}
+		}
+	}
+	p := model.Params{Temperature: 0.7, TopP: 0.8, TopK: 20, MaxTokens: maxOut, Effort: e.Cfg.Effort, Operation: "investigation"}
 	if limit, _ := e.rateLimit(); limit > 0 {
-		// Only a provider-reported per-minute token budget constrains the
-		// completion allowance; without one, the full configured reply budget
-		// goes out so capable providers are not truncated at a fixed cap.
-		p.MaxTokens = max(256, min(p.MaxTokens, limit/2))
+		// A learned per-minute token budget caps the completion allowance so a
+		// request can fit the window, but never below a working floor: a floor of
+		// a few hundred tokens only produces truncated replies and wasted retry
+		// steps. The cap also never reserves more than the budget itself.
+		cap := limit / 2
+		if cap > p.MaxTokens {
+			cap = p.MaxTokens
+		}
+		floor := replyFloor
+		if limit < 2*floor {
+			floor = max(256, limit-256)
+		}
+		if cap < floor {
+			cap = floor
+		}
+		if headroom := max(256, limit-256); cap > headroom {
+			cap = headroom
+		}
+		p.MaxTokens = cap
 	}
 	if eff, _ := model.NormalizeEffort(p.Effort); eff != "" && eff != "off" {
 		p.Temperature, p.TopP = 0.6, 0.95
@@ -313,29 +367,15 @@ func (e *Engine) params() model.Params {
 
 // AttackPathSnapshot returns the current planner snapshot from the runtime.
 // On planner error it returns an empty disabled/error snapshot and false; callers
-// must not treat this as a reusable cached graph.
+// must not treat this as a reusable cached graph. The result is memoized against
+// the blackboard version between calls.
 func (e *Engine) AttackPathSnapshot() (AttackPathSnapshot, bool) {
-	if e == nil || e.Planner == nil {
-		return AttackPathSnapshot{}, false
-	}
-	res, err := e.Planner.PlannerSnapshot(context.Background(), e.Cfg.AttackPath.Normalize())
-	if err != nil {
-		e.note("[planner] %v", err)
-		return AttackPathSnapshot{Enabled: e.Cfg.AttackPath.Normalize().Enabled}, false
-	}
-	return res.Snapshot, len(res.Snapshot.Results) > 0
+	return e.cachedPlannerSnapshot()
 }
 
 // LastAttackPathSnapshot returns the last planner snapshot observed by the engine.
 func (e *Engine) LastAttackPathSnapshot() (AttackPathSnapshot, bool) {
-	if e == nil || e.Planner == nil {
-		return AttackPathSnapshot{}, false
-	}
-	res, err := e.Planner.PlannerSnapshot(context.Background(), e.Cfg.AttackPath.Normalize())
-	if err != nil {
-		return AttackPathSnapshot{}, false
-	}
-	return res.Snapshot, len(res.Snapshot.Results) > 0
+	return e.cachedPlannerSnapshot()
 }
 
 func (e *Engine) webResearchContext() string {
@@ -365,7 +405,9 @@ func (e *Engine) webResearchContext() string {
 }
 
 // reconResearchContext builds a research prompt from recon-discovered assets
-// that have technology information but haven't been researched yet.
+// that have technology information but haven't been researched yet. The list is
+// ranked and capped: a target with tens of thousands of hosts must not turn
+// this section into the whole prompt.
 func (e *Engine) reconResearchContext() string {
 	if e.Tools == nil || e.Tools.Extra == nil || e.Tools.Extra.Recon == nil {
 		return ""
@@ -373,6 +415,9 @@ func (e *Engine) reconResearchContext() string {
 	assets := e.Tools.Extra.Recon.ResearchAssets()
 	if len(assets) == 0 {
 		return ""
+	}
+	if len(assets) > researchAssetsShown {
+		assets = assets[:researchAssetsShown]
 	}
 	var b strings.Builder
 	b.WriteString("[Recon research] These assets were discovered during recon and may need technology research:\n")
@@ -383,13 +428,33 @@ func (e *Engine) reconResearchContext() string {
 	return b.String()
 }
 
+// researchAssetsShown caps the recon research section of the prompt.
+const researchAssetsShown = 8
+
 // attackPathContext builds a deterministic attack-path summary from current blackboard state.
-// It is analysis-only: no tool execution, no scope bypass, no evidence invention.
+// It is analysis-only: no tool execution, no scope bypass, no evidence invention. The summary is
+// cached against the blackboard version so an unchanged graph is not re-rendered into every
+// attempt's prompt.
 func (e *Engine) attackPathContext() string {
 	snap, ok := e.AttackPathSnapshot()
 	if !ok || !snap.Enabled || len(snap.Results) == 0 {
 		return ""
 	}
+	key := fmt.Sprintf("%d/%d/%d", snap.GraphNodes, snap.GraphEdges, len(snap.Results))
+	e.apMu.Lock()
+	cached := e.apCache
+	e.apMu.Unlock()
+	if cached.key == key {
+		return cached.text
+	}
+	text := e.renderAttackPath(snap)
+	e.apMu.Lock()
+	e.apCache = attackPathCache{key: key, text: text}
+	e.apMu.Unlock()
+	return text
+}
+
+func (e *Engine) renderAttackPath(snap AttackPathSnapshot) string {
 	results := snap.Results
 	if len(results) > 3 {
 		results = results[:3]

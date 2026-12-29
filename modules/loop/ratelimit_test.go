@@ -20,6 +20,9 @@ import (
 // TestInvestigationContinuesAfterTPM413 reproduces the hosted Groq 413:
 // "on tokens per minute (TPM): Limit 2000, Requested 2436".
 func TestInvestigationContinuesAfterTPM413(t *testing.T) {
+	oldWindow := providerWindow
+	providerWindow = time.Second // a real minute of pacing is not what this test is about
+	defer func() { providerWindow = oldWindow }()
 	var mu sync.Mutex
 	var bodies []string
 	var budgets []int
@@ -64,8 +67,12 @@ func TestInvestigationContinuesAfterTPM413(t *testing.T) {
 		t.Fatalf("expected a retry after compacting context, got %d attempts", len(bodies))
 	}
 	last := bodies[len(bodies)-1]
+	sizes := make([]int, len(bodies))
+	for i, b := range bodies {
+		sizes[i] = len(b)
+	}
 	if len(last) >= len(bodies[0]) {
-		t.Fatalf("context was not reduced: %d -> %d bytes", len(bodies[0]), len(last))
+		t.Fatalf("context was not reduced: %d -> %d bytes (all bodies: %v)", len(bodies[0]), len(last), sizes)
 	}
 	if budgets[len(budgets)-1] > 1000 {
 		t.Fatalf("completion allowance was not reduced for 2000 TPM budget: %v", budgets)

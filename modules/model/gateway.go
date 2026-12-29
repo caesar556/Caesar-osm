@@ -17,9 +17,15 @@ const (
 // Capabilities describes a provider's model/transport capabilities.
 type Capabilities struct {
 	ContextTokens     int  `json:"context_tokens"`
+	MaxOutputTokens   int  `json:"max_output_tokens"`   // 0 = unknown / same as context
 	NativeToolCalling bool `json:"native_tool_calling"`
 	Streaming         bool `json:"streaming"`
 	SupportsReasoning bool `json:"supports_reasoning"`
+
+	// Source records where the values came from, for diagnostics and
+	// distinguishing automatic discovery from manual configuration.
+	// Values: "user", "provider", "catalog", "default".
+	Source string `json:"source,omitempty"`
 }
 
 // Provider abstracts an LLM backend behind a single completion contract.
@@ -53,12 +59,14 @@ func (c *ClientProvider) Capabilities() Capabilities {
 	if c == nil {
 		return Capabilities{}
 	}
-	if c.Caps.ContextTokens <= 0 {
-		caps := c.Caps
+	caps := c.Caps
+	if caps.ContextTokens <= 0 {
 		caps.ContextTokens = 32768
-		return caps
+		if caps.Source == "user" || caps.Source == "catalog" {
+			// user/catalog already set their own floor; only the default fallback gets the hardcoded value
+		}
 	}
-	return c.Caps
+	return caps
 }
 
 // FallbackProvider tries Primary and falls back to Secondary if Primary returns an error.

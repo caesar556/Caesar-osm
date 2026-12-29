@@ -338,9 +338,23 @@ func (t *Tools) srcCerts(ctx context.Context, m *recon.Map, q string) answer {
 			a.facts = append(a.facts, recon.Fact{From: q, Rel: "certificate names", To: n, Kind: kindOf(n), Note: note})
 		}
 	}
-	a.text = fmt.Sprintf("%s: %d certificates for %s name %d hosts, %d of them only on certificates that ran out.\n%s", service, len(cs), q, len(show), old, strings.Join(show, " "))
+	ranked := m.Rank(show)
+	if len(ranked) > subdomainsShown {
+		ranked = ranked[:subdomainsShown:subdomainsShown]
+	}
+	a.text = fmt.Sprintf("%s: %d certificates for %s name %d hosts, %d of them only on certificates that ran out.\n%s", service, len(cs), q, len(show), old, strings.Join(ranked, " "))
+	if left := len(show) - len(ranked); left > 0 {
+		a.text += fmt.Sprintf("\n… and %d more names, in the map: ask recon_map about the domain, or dns for the ones that matter", left)
+	}
 	if len(beside) > 0 {
-		a.text += "\nOther domains on the same certificates: " + strings.Join(sortedNames(beside), " ")
+		bs := sortedNames(beside)
+		if len(bs) > subdomainsShown {
+			bs = bs[:subdomainsShown:subdomainsShown]
+		}
+		a.text += "\nOther domains on the same certificates: " + strings.Join(bs, " ")
+		if left := len(beside) - len(bs); left > 0 {
+			a.text += fmt.Sprintf(" … and %d more", left)
+		}
 		for _, x := range sortedNames(beside) {
 			a.name(m, q, "shares a certificate with", x, "")
 		}

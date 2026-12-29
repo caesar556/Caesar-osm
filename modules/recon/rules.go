@@ -207,10 +207,9 @@ func (m *Map) relate(a *Asset) {
 var weak = []string{"name matches", "name server", "mail sender"}
 
 func (m *Map) linkedTo(name string) (out []Link) {
-	for _, l := range m.Links {
-		if l.To == name {
-			out = append(out, l)
-		}
+	m.ensureIndexes()
+	for _, i := range m.toIdx[name] {
+		out = append(out, m.Links[i])
 	}
 	return out
 }

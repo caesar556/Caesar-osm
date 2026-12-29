@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"caesar-osm/modules/scope"
@@ -66,7 +67,8 @@ func netTool(name string) (string, error) {
 }
 
 // NetJailWorks: nil when a job can get network, else why not. It starts one, so it is the real thing that is tested.
-func NetJailWorks() error {
+// The result is memoized: the network namespace probe runs once per process, not once per test.
+var NetJailWorks = sync.OnceValue(func() error {
 	dir, err := os.MkdirTemp("", "osm-net-")
 	if err != nil {
 		return err
@@ -78,7 +80,7 @@ func NetJailWorks() error {
 		return fmt.Errorf("network jail self-test exited %d with output %q", code, out)
 	}
 	return nil
-}
+})
 
 // wildNames: names under the scope's *.domains in the command, in files of the work folder it names, and seen before.
 func (b Box) wildNames(argv []string) []string {

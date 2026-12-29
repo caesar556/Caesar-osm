@@ -36,6 +36,8 @@ func (u *UI) FormatError(err error) string {
 		strings.Contains(lower, "quota exceeded") ||
 		strings.Contains(lower, "credit balance"):
 		return debugSuffix("[CONFIG ERROR] Provider quota exhausted. Check billing or API limits.", raw)
+	case strings.Contains(lower, "thought_signature"):
+		return debugSuffix("[CONFIG ERROR] Gemini thinking mode is incompatible with multi-turn tool calls. Set \"effort\": \"off\" and \"supports_reasoning\": false in your Gemini provider config.", raw)
 	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "tpm"):
 		return debugSuffix("[RATE LIMIT] Model request temporarily limited. Try again shortly.", raw)
 	case strings.Contains(lower, "search error") ||

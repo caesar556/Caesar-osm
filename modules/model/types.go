@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 )
@@ -20,6 +21,12 @@ type ToolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"` // a JSON object as a string (OpenAI format)
 	} `json:"function"`
+	// ExtraContent carries provider-specific opaque metadata that must be
+	// round-tripped verbatim. Gemini thinking mode stores a thought_signature
+	// here (extra_content.google.thought_signature); omitting it on replay
+	// causes HTTP 400. Stored as raw JSON so no provider-specific types leak
+	// into this package.
+	ExtraContent map[string]json.RawMessage `json:"extra_content,omitempty"`
 }
 
 type Params struct {

@@ -112,6 +112,10 @@ func writeSubdomainArtifact(path, content string) error {
 
 const nameWait = 90 * time.Second // for one of them; what it found by then counts
 
+// subdomainsShown caps how many of a source's names go into the model-visible
+// answer; the rest stay in the artifacts and recon lists.
+const subdomainsShown = 80
+
 var nameSlots = make(chan struct{}, 6) // two domains at a time: bbot alone starts several processes
 
 // listNames runs one of nameTools through the gate with no target check: the enumeration tools ask public
@@ -234,8 +238,18 @@ func (t *Tools) srcSubdomains(ctx context.Context, m *recon.Map, q string) answe
 		return answer{status: "empty", text: strings.Join(counts, ", ") + ": no subdomain of " + q + missing + artifactNote}
 	}
 	names := m.Rank(sortedNames(by)) // the map takes the first ones
-	a := answer{status: "ok", text: fmt.Sprintf("%d subdomains of %s: %s%s\n%s%s", len(by), q, strings.Join(counts, ", "), missing, strings.Join(names, " "), artifactNote),
-		facts: []recon.Fact{{To: q, Kind: "domain"}}}
+	// The model sees the names most worth a look; the whole list lives in the
+	// artifacts and the recon lists, so a 22k-name domain cannot flood context.
+	shown := names
+	if len(shown) > subdomainsShown {
+		shown = shown[:subdomainsShown:subdomainsShown]
+	}
+	text := fmt.Sprintf("%d subdomains of %s: %s%s\n%s", len(by), q, strings.Join(counts, ", "), missing, strings.Join(shown, " "))
+	if left := len(names) - len(shown); left > 0 {
+		text += fmt.Sprintf("\n… and %d more: all of them are in ~/recon-names.txt and the artifact folder; ask recon_map or dns for the ones that matter", left)
+	}
+	text += artifactNote
+	a := answer{status: "ok", text: text, facts: []recon.Fact{{To: q, Kind: "domain"}}}
 	for _, n := range names {
 		a.facts = append(a.facts, recon.Fact{From: q, Rel: "subdomain", To: n, Kind: "host"})
 	}

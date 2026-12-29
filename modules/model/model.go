@@ -88,6 +88,7 @@ var MaxRateLimitRetries = 3
 type RateLimitError struct {
 	Status     int // HTTP status (429 or 413)
 	Model      string
+	Kind       string        // "tpm", "rpm", "tpd", "rpd", or "" when unknown
 	Limit      int
 	Requested  int
 	Used       int
@@ -105,7 +106,16 @@ func (e *RateLimitError) Error() string {
 		msg += " for " + e.Model
 	}
 	if e.Limit > 0 {
-		msg += fmt.Sprintf(" (limit %d tokens per minute", e.Limit)
+		unit := "tokens per minute"
+		switch e.Kind {
+		case "rpm":
+			unit = "requests per minute"
+		case "tpd":
+			unit = "tokens per day"
+		case "rpd":
+			unit = "requests per day"
+		}
+		msg += fmt.Sprintf(" (limit %d %s", e.Limit, unit)
 		if e.Requested > 0 {
 			msg += fmt.Sprintf(", requested %d", e.Requested)
 		}
@@ -137,16 +147,18 @@ type rateLimitInfo struct {
 var (
 	tpmLimitRE     = regexp.MustCompile(`(?i)(?:tpm|tokens? per minute)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}tpm`)
 	rpmLimitRE     = regexp.MustCompile(`(?i)(?:rpm|requests? per minute)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}rpm`)
+	tpdLimitRE     = regexp.MustCompile(`(?i)(?:tpd|tokens? per day|daily token)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}(?:tpd|tokens? per day)`)
+	rpdLimitRE     = regexp.MustCompile(`(?i)(?:rpd|requests? per day|daily request)[^\d]{0,80}limit\s*[:=]?\s*(\d+)|limit\s*[:=]?\s*(\d+)[^\d]{0,40}(?:rpd|requests? per day)`)
 	tpmRequestedRE = regexp.MustCompile(`(?i)requested\s*[:=]?\s*(\d+)`)
 	tpmUsedRE      = regexp.MustCompile(`(?i)used\s*[:=]?\s*(\d+)`)
 	tryAgainRE     = regexp.MustCompile(`(?i)try again in\s*(\d+(?:\.\d+)?)\s*(ms|s|seconds?|m|minutes?)`)
 )
 
 // IsRateLimitText reports whether an error string describes a provider rate
-// limit (HTTP 429 or a TPM/RPM window) rather than a hard failure.
+// limit (HTTP 429 or a TPM/RPM/TPD/RPD window) rather than a hard failure.
 func IsRateLimitText(s string) bool {
 	lower := strings.ToLower(s)
-	for _, marker := range []string{"429", "rate limit", "tpm", "rpm", "too many requests"} {
+	for _, marker := range []string{"429", "rate limit", "tpm", "rpm", "tpd", "rpd", "too many requests", "tokens per day", "requests per day"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
@@ -165,6 +177,32 @@ func RateWaitBudget() time.Duration {
 		}
 	}
 	return 5 * time.Minute
+}
+
+// contextOverflowRE names genuine prompt-overflow answers: the request cannot
+// fit the model's context window (413 without a token budget, context-length
+// and prompt-too-long errors). TPM wording ("tokens per minute", "rate limit")
+// is deliberately absent: a per-minute budget is waited out or trimmed bounded,
+// never answered by destroying the conversation.
+var contextOverflowRE = regexp.MustCompile(`(?i)HTTP 413|request too large|context[ _]?(length|size|window|limit)|context_length_exceeded|maximum context|prompt is too long|exceeds the available context`)
+
+// PromptReductionNeeded reports whether an error demands a smaller prompt: a
+// 413 (with or without a stated per-minute token budget) or a context-window
+// overflow. A 429 per-minute limit never does: waiting out the window is the
+// whole remedy, and compacting on it only destroys investigation history.
+func PromptReductionNeeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rl *RateLimitError
+	if errors.As(err, &rl) && rl.Status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	s := err.Error()
+	if IsRateLimitText(s) && !strings.Contains(s, "413") {
+		return false
+	}
+	return contextOverflowRE.MatchString(s)
 }
 
 // RateLimitDetails extracts a provider's stated limit and wait from any error
@@ -217,6 +255,14 @@ func parseRateLimit(raw []byte, header string) rateLimitInfo {
 	} else if m := rpmLimitRE.FindStringSubmatch(s); m != nil {
 		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
 			info.limit, info.kind = v, "rpm"
+		}
+	} else if m := tpdLimitRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
+			info.limit, info.kind = v, "tpd"
+		}
+	} else if m := rpdLimitRE.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(cmp.Or(m[1], m[2])); err == nil {
+			info.limit, info.kind = v, "rpd"
 		}
 	}
 	if m := tpmRequestedRE.FindStringSubmatch(s); m != nil {
@@ -366,6 +412,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 			return Reply{}, &RateLimitError{
 				Status:     status,
 				Model:      c.Model,
+				Kind:       a.rl.kind,
 				Limit:      a.rl.limit,
 				Requested:  a.rl.requested,
 				Used:       a.rl.used,
@@ -427,6 +474,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 				return Reply{}, &RateLimitError{
 					Status:     status,
 					Model:      c.Model,
+					Kind:       a.rl.kind,
 					Limit:      a.rl.limit,
 					Requested:  a.rl.requested,
 					Used:       a.rl.used,
@@ -442,6 +490,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Msg, tools json.RawMessage, p 
 			return Reply{}, &RateLimitError{
 				Status:     status,
 				Model:      c.Model,
+				Kind:       a.rl.kind,
 				Limit:      a.rl.limit,
 				Requested:  a.rl.requested,
 				Used:       a.rl.used,
@@ -598,10 +647,14 @@ func (c *Client) readStream(r io.Reader) (Reply, error) {
 					Reasoning  string `json:"reasoning_content"`
 					Reasoning2 string `json:"reasoning"` // OpenAI/Groq reasoning models stream the text here
 					ToolCalls  []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Type     string `json:"type"`
-						Function struct{ Name, Arguments string }
+						Index        int                        `json:"index"`
+						ID           string                     `json:"id"`
+						Type         string                     `json:"type"`
+						ExtraContent map[string]json.RawMessage `json:"extra_content,omitempty"`
+						Function     struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						}
 					} `json:"tool_calls"`
 				} `json:"delta"`
 				Finish string `json:"finish_reason"`
@@ -652,6 +705,18 @@ func (c *Client) readStream(r io.Reader) (Reply, error) {
 				}
 				call.Function.Name += tc.Function.Name
 				call.Function.Arguments += tc.Function.Arguments
+				// Gemini thinking mode: extra_content.google.thought_signature must
+				// be preserved verbatim and replayed in the next turn's history,
+				// or the model returns HTTP 400. It arrives in a single chunk, not
+				// delta-appended, so overwrite rather than accumulate.
+				if len(tc.ExtraContent) > 0 {
+					if call.ExtraContent == nil {
+						call.ExtraContent = make(map[string]json.RawMessage)
+					}
+					for k, v := range tc.ExtraContent {
+						call.ExtraContent[k] = v
+					}
+				}
 			}
 		}
 	}
@@ -668,16 +733,49 @@ func (c *Client) readStream(r io.Reader) (Reply, error) {
 	return rep, nil
 }
 
+// IsDailyQuotaError reports whether an error is a daily token or request quota
+// exhaustion (TPD/RPD). Daily quotas reset at midnight, not within minutes, so
+// callers must not retry within the investigation's patience budget.
+func IsDailyQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{"tokens per day", "requests per day", "tpd", "rpd", "daily limit", "daily token", "daily request"} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	var rl *RateLimitError
+	if errors.As(err, &rl) {
+		return rl.Kind == "tpd" || rl.Kind == "rpd"
+	}
+	return false
+}
+
 // isQuotaError returns true when an HTTP 429 body indicates permanent quota/billing exhaustion
-// rather than a transient per-minute rate limit, so the client fails fast instead of retrying.
+// rather than a transient per-minute or per-day rate limit window, so the client fails fast
+// instead of retrying. This covers daily token/request budgets (TPD/RPD) in addition to the
+// classic billing-exhaustion patterns, because a 429-with-daily-limit cannot be waited out
+// within the investigation's patience budget (the window resets at midnight, not in minutes).
 func isQuotaError(raw []byte) bool {
 	s := strings.ToLower(string(raw))
 	for _, marker := range []string{
+		// Billing exhaustion
 		"insufficient_quota",
 		"exceeded your current quota",
 		"quota exceeded",
 		"credit balance",
 		"billing hard limit",
+		// Daily limits (Groq TPD/RPD, OpenRouter daily cap, etc.)
+		// These cannot be waited out within a 5-minute patience budget.
+		"tokens per day",
+		"requests per day",
+		"tpd",
+		"rpd",
+		"daily limit",
+		"daily token",
+		"daily request",
 	} {
 		if strings.Contains(s, marker) {
 			return true

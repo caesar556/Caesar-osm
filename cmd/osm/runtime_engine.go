@@ -9,6 +9,7 @@ import (
 	"caesar-osm/modules/exploitation"
 	"caesar-osm/modules/intel"
 	"caesar-osm/modules/loop"
+	"caesar-osm/modules/model"
 	"caesar-osm/modules/recon"
 	"caesar-osm/modules/tools"
 	"cmp"
@@ -42,6 +43,13 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	// loop.Turn handles per-minute waits and context compaction; bound the
 	// client's own retries so the two layers do not wait through the same window twice.
 	execCli.MaxRetries = 1
+	var execProv model.Provider
+	if gw != nil {
+		execProv = gw.For(model.RoleExecutor)
+	}
+	if execProv == nil {
+		execProv = &model.ClientProvider{Client: execCli, Caps: execCfg.Capabilities()}
+	}
 
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
@@ -198,9 +206,34 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	if maxSteps <= 0 {
 		maxSteps = 40
 	}
-	ctxTokens := execCfg.ContextTokens
+	execCaps := execProv.Capabilities()
+	ctxTokens := execCaps.ContextTokens
 	if ctxTokens <= 0 {
 		ctxTokens = 32768
+	}
+
+	// Dynamic reply budget: use MaxOutputTokens when the catalog/user set it,
+	// otherwise fall back to what the config says, then replyRoom.
+	//
+	// This is intentionally not prompt-size-driven here: prompt size changes
+	// every step. The loop's params() and EffectiveContextBudget already shrink
+	// the per-step budget when the prompt grows; what we set here is the ceiling
+	// that neither the config's raw max_tokens nor any hardcoded constant should
+	// silently override.
+	configuredReply := execCfg.MaxTokens // explicit user setting, may be 0
+	catalogMax := execCaps.MaxOutputTokens
+	replyBudget := catalogMax
+	if configuredReply > 0 {
+		// User explicitly set max_tokens: respect it, but cap at the catalog's
+		// known ceiling so we don't send a request the model must reject.
+		if catalogMax > 0 && configuredReply > catalogMax {
+			replyBudget = catalogMax
+		} else {
+			replyBudget = configuredReply
+		}
+	}
+	if replyBudget <= 0 {
+		replyBudget = 2048 // safe default for unknown models with no config
 	}
 
 	a.mu.Lock()
@@ -238,7 +271,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			Attempts:    investigationAttempts(a.activeCTF),
 			Ctx:         ctxTokens,
 			Effort:      effort,
-			Reply:       execCfg.MaxTokens,
+			Reply:       replyBudget,
 			NoFlagCheck: !a.activeCTF,
 			Delegate:    true,
 			Reviewer:    loop.ReviewerConfig{Mode: loop.ReviewerModeAll},

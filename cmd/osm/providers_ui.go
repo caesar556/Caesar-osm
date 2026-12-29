@@ -17,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"caesar-osm/modules/config"
+	"caesar-osm/modules/model"
 )
 
 type providerPreset struct {
@@ -278,6 +279,17 @@ func (a *App) activateProviderModel(prov, modelID string, ctxTokens int) {
 	if ctxTokens > 0 && p.ContextTokens == 0 {
 		p.ContextTokens = ctxTokens
 	}
+	// When the user picks a model interactively and has not set MaxTokens/ContextTokens
+	// explicitly, seed from the catalog so investigations start with correct budgets.
+	spec, known := model.LookupModel(p.Model)
+	if known {
+		if p.ContextTokens <= 0 {
+			p.ContextTokens = spec.ContextTokens
+		}
+		if p.MaxTokens <= 0 && spec.MaxOutputTokens > 0 {
+			p.MaxTokens = spec.MaxOutputTokens
+		}
+	}
 	a.cfg.Providers[prov] = p
 	a.cfg.ActiveProvider = prov
 	a.cfg.Roles.Planner.Primary = prov
@@ -398,16 +410,28 @@ func (a *App) handleConnect(arg string) {
 
 func (a *App) saveConnectedProvider(name, ptype, baseURL, modelName, apiKey, keyEnv string) {
 	t := true
+	modelID := cmp.Or(modelName, "default")
+	// Seed ContextTokens and MaxTokens from the catalog so new providers start
+	// with realistic values. User can always override in config.json.
+	spec, _ := model.LookupModel(modelID)
+	ctxTokens := spec.ContextTokens
+	maxTokens := spec.MaxOutputTokens
+	if ctxTokens <= 0 {
+		ctxTokens = 65536 // conservative default for unknown hosted models
+	}
+	if maxTokens <= 0 {
+		maxTokens = 4096 // conservative default for unknown hosted models
+	}
 	p := config.ProviderConfig{
 		Name:              name,
 		Type:              cmp.Or(ptype, "openai-compatible"),
 		BaseURL:           strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		APIKey:            apiKey,
 		APIKeyEnv:         keyEnv,
-		Model:             cmp.Or(modelName, "default"),
-		MaxTokens:         4096,
+		Model:             modelID,
+		MaxTokens:         maxTokens,
 		Effort:            "high",
-		ContextTokens:     65536,
+		ContextTokens:     ctxTokens,
 		NativeToolCalling: &t,
 		Streaming:         &t,
 		SupportsReasoning: &t,

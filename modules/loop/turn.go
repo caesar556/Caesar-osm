@@ -28,9 +28,19 @@ func (e *Engine) attempt(ctx context.Context, resumed bool) (answer, stop string
 			task += "\n\n[OSM workflow guidance]\n" + guidance
 		}
 	}
-	if dom := e.intelDomain(); dom != "" {
+	if dom := e.intelDomain(); dom != "" && e.Intel != nil {
 		if _, intelCtx, ierr := e.Intel.StartEngagement(dom, e.State.Scope(), e.State.Assets()); ierr == nil && intelCtx != "" {
-			task += "\n\n" + intelCtx
+			// An unchanged engagement context is injected once: repeating it every
+			// attempt only spends tokens the investigation needs elsewhere.
+			e.intelMu.Lock()
+			known := e.intelTk == dom && e.intelTx == intelCtx
+			e.intelMu.Unlock()
+			if !known {
+				e.intelMu.Lock()
+				e.intelTk, e.intelTx = dom, intelCtx
+				e.intelMu.Unlock()
+				task += "\n\n" + intelCtx
+			}
 		}
 	}
 	if ap := e.attackPathContext(); ap != "" {
@@ -139,6 +149,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			// replaced by a state summary (an avoidable token cost).
 			if e.Cfg.Ctx > e.reply() && est > e.Cfg.Ctx-e.reply() {
 				msgs, lastTotal, since = e.compact(msgs, true), 0, 0
+				msgs = pruneOldReasoning(msgs)
 				e.note("[agent] context nearly full: old turns replaced by the state summary")
 			}
 		}
@@ -146,13 +157,16 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		if final {
 			schema = nil
 		}
+		schemaTokens := charsTokens(len(schema))
 		msgs = e.withRenderedContext(msgs)
 		var rep model.Reply
 		var err error
 		toolSchemaRetries, compactRetries := 0, 0
 		rateWaited, rateWaits, rlBackoff := time.Duration(0), 0, 3*time.Second
 		for {
-			if w := e.paceWait(chars(msgs)/4 + p.MaxTokens); w > 0 {
+			// Tool schemas travel with every request and are billed as prompt
+			// tokens, so pacing must reserve them beside the messages and reply.
+			if w := e.paceWait(chars(msgs)/4 + schemaTokens + p.MaxTokens); w > 0 {
 				e.note("[agent] pacing the provider's per-minute window: waiting %s before the next request", w.Round(time.Second))
 				select {
 				case <-time.After(w):
@@ -164,6 +178,11 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			rep, err = e.Model.Chat(ctx, msgs, schema, p)
 			if err == nil {
 				e.markTokens(rep.PromptTokens + rep.GenTokens)
+				// The provider took the reduced prompt: go back to the normal,
+				// window-sized state snapshot for the steps that follow.
+				e.schemaMu.Lock()
+				e.snapShrink = false
+				e.schemaMu.Unlock()
 			}
 			if err != nil && ctx.Err() == nil {
 				limit, _, _, wait, hasLimit := model.RateLimitDetails(err)
@@ -180,14 +199,18 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 						e.SetRPMLimit(limit)
 					}
 				}
-				if (overflowRE.MatchString(err.Error()) || hasLimit) && compactRetries < 2 {
+				// Only a genuine prompt overflow (413 or context-window error)
+				// shrinks the prompt. A per-minute limit (429/TPM) never compacts:
+				// waiting out its window is the remedy, and compaction would throw
+				// away tool results and decisions the investigation still needs.
+				if model.PromptReductionNeeded(err) && compactRetries < 2 {
 					compactRetries++
-					msgs, lastTotal, since = e.compact(msgs, false), 0, 0
+					msgs, lastTotal, since = e.shrinkPrompt(msgs)
 					msgs = e.withRenderedContext(msgs)
 					// Honor the provider's stated window (bounded to 60s) so the
 					// per-minute budget resets before continuing the investigation.
 					if wait > 0 && wait <= time.Minute {
-						e.note("[agent] provider rate limit; waiting %s for the window, then continuing with reduced context", wait.Round(time.Second))
+						e.note("[agent] provider limit with a smaller prompt; waiting %s for the window before retrying", wait.Round(time.Second))
 						select {
 						case <-time.After(wait):
 						case <-ctx.Done():
@@ -195,11 +218,17 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 						}
 						rateWaited += wait
 					} else {
-						e.note("[agent] prompt exceeded provider token budget; compacting context and retrying")
+						e.note("[agent] prompt exceeded the context budget: old tool outputs trimmed, newest kept")
 					}
 					continue
 				}
 				if hasLimit || model.IsRateLimitText(err.Error()) {
+					// A daily quota (TPD/RPD) cannot be waited out within the patience
+					// budget — the window resets at midnight, not in minutes. Fail fast
+					// so the user sees the error immediately and can switch providers.
+					if model.IsDailyQuotaError(err) {
+						break // fall through to the terminal error path below
+					}
 					// A rate-limited primary should not burn the whole patience
 					// budget before the configured fallback executor is tried.
 					if fb, ok := e.fallbackExecutorReply(ctx, msgs, schema, p); ok {
@@ -272,6 +301,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			calls, m.ToolCalls = nil, nil
 		}
 		msgs = append(msgs, model.Msg{Role: "assistant", Content: m.Content, Reasoning: m.Reasoning, ToolCalls: m.ToolCalls})
+		msgs = pruneOldReasoning(msgs)
 		lastTotal, since = rep.PromptTokens+rep.GenTokens, len(msgs)
 		st.Step()
 		e.emit(Event{Kind: "step", Step: st.Steps(), Prompt: rep.PromptTokens, Gen: rep.GenTokens, TPS: rep.TPS})
@@ -435,17 +465,49 @@ func (e *Engine) hunted(execs []blackboard.Exec) bool {
 	return n >= huntCalls
 }
 
-// Schema returns the job's tools, plus delegate when offered.
+// phaseDropped lists tools whose schemas are withheld while the investigation
+// is still in its recon phase: heavy exploitation and scanner surfaces that no
+// call has used yet. They stay one `load` away, and the first call of that
+// family (or an explicit load of their group) restores them for the rest of the
+// attempt, so nothing the model needs is ever unreachable.
+var phaseDropped = map[string]bool{
+	"exploit_attempt": true,
+	"nuclei":         true,
+	"msf_search":     true,
+	"msf_info":       true,
+	"msf_exec":       true,
+}
+
+// phaseExploitTools names the tools that end the recon phase for schema
+// purposes once any of them ran.
+var phaseExploitTools = map[string]bool{
+	"exploit_attempt": true, "nuclei": true, "msf_exec": true,
+	"msf_search": true, "msf_info": true, "prove_xss": true, "prove_callback": true,
+}
+
+// phaseExploitStarted reports whether an exploitation-family tool has run or
+// been loaded in this conversation, which ends the recon schema phase.
+func (e *Engine) phaseExploitStarted() bool {
+	e.schemaMu.Lock()
+	seen := e.exploitSeen
+	e.schemaMu.Unlock()
+	if seen {
+		return true
+	}
+	return e.Tools != nil && e.Tools.AnyLoaded(phaseExploitTools)
+}
+
+// Schema returns the job's tools, plus delegate when offered. During a recon
+// phase (no exploitation-family call has run and the model has not loaded those
+// groups) the heavy exploitation and scanner schemas are withheld: they travel
+// with every request and are billed as prompt tokens against the same
+// per-minute budget as the messages.
 func (e *Engine) Schema() json.RawMessage {
-	s := e.Tools.Schema()
-	trimmed := strings.TrimSpace(string(s))
-	if trimmed == "" {
-		trimmed = "[]"
+	raw := e.Tools.Schema()
+	if drop := e.phaseDrop(); drop != nil {
+		raw = e.filterSchema(raw, drop)
 	}
-	if trimmed == "[]" {
-		trimmed = "[]"
-	}
-	base := strings.TrimSuffix(trimmed, "]")
+	base := strings.TrimSuffix(strings.TrimSpace(string(raw)), "]")
 	if base != "[" {
 		base += ", "
 	}
@@ -455,6 +517,46 @@ func (e *Engine) Schema() json.RawMessage {
 		base += ", " + delegateSchema(e.Cfg.Agents)
 	}
 	return json.RawMessage(base + "]")
+}
+
+// phaseDrop is nil once the investigation left its recon phase.
+func (e *Engine) phaseDrop() map[string]bool {
+	if e.phaseExploitStarted() {
+		return nil
+	}
+	return phaseDropped
+}
+
+// filterSchema removes each dropped tool's schema element from a JSON array of
+// function schemas, keeping every other element byte for byte.
+func (e *Engine) filterSchema(raw json.RawMessage, drop map[string]bool) json.RawMessage {
+	if len(drop) == 0 {
+		return raw
+	}
+	var parts []json.RawMessage
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return raw
+	}
+	kept := parts[:0]
+	for _, p := range parts {
+		var def struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(p, &def) == nil && drop[def.Function.Name] {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) == len(parts) {
+		return raw
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 // fallbackExecutorReply completes one executor step through the configured role

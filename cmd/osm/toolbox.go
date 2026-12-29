@@ -49,6 +49,12 @@ var extTools = []extToolSpec{
 		VerFlag: "-version",
 	},
 	{
+		Name:    "katana",
+		GoPkg:   "github.com/projectdiscovery/katana/cmd/katana@latest",
+		UsedBy:  "crawl (bulk endpoint discovery over many in-scope hosts)",
+		VerFlag: "-version",
+	},
+	{
 		Name:    "nuclei",
 		GoPkg:   "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
 		UsedBy:  "nuclei tool (CVE/template scan)",
@@ -197,7 +203,7 @@ func (a *App) installToolsCmd(ctx context.Context, arg string, update bool) {
 				}
 			}
 			if !found {
-				a.ui.Warn(fmt.Sprintf("Unknown tool %q. Available: subfinder, naabu, nmap, bbot, amass, nuclei, httpx, msfconsole, chromium", name))
+				a.ui.Warn(fmt.Sprintf("Unknown tool %q. Available: subfinder, naabu, nmap, bbot, amass, nuclei, katana, httpx, msfconsole, chromium", name))
 			}
 		}
 	}

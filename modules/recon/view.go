@@ -268,8 +268,9 @@ func (m *Map) About(name string) string {
 		b.WriteString("\n- " + n)
 	}
 	n := 0
-	for _, l := range m.Links {
-		if l.From == name || l.To == name {
+	m.ensureIndexes()
+	for _, idx := range append(append([]int(nil), m.fromIdx[name]...), m.toIdx[name]...) {
+		if l := m.Links[idx]; l.From == name || l.To == name {
 			if n++; n <= 25 {
 				fmt.Fprintf(&b, "\n%s -%s-> %s (step %d)", l.From, l.Rel, l.To, l.Step)
 			}
