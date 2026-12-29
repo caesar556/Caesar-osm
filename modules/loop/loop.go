@@ -106,11 +106,12 @@ type Engine struct {
 	tpmRetryAfter time.Duration
 	win           rateWindow // spend inside the current provider per-minute window
 
-	supMu  sync.Mutex
-	crewMu sync.Mutex // protects crew and helper fields
-	crew   []*helper  // the conversation's helpers, id = index+1; only the turn's goroutine adds
-	slots  chan struct{}
-	logMu  sync.Mutex // helpers report progress too: one event at a time
+	supMu    sync.Mutex
+	crewMu   sync.Mutex // protects crew and helper fields
+	crew     []*helper  // the conversation's helpers, id = index+1; only the turn's goroutine adds
+	slots    chan struct{}
+	logMu    sync.Mutex // helpers report progress too: one event at a time
+	failures *FailureMemory // structured failure memory, persists across attempts and compaction
 }
 
 // overflowRE: a server saying the prompt didn't fit (llama-server "context size", OpenAI "context length" /
@@ -130,11 +131,23 @@ const (
 	replyRoom    = 2048  // tokens kept free for the reply (= max new tokens)
 	summaryChars = 4000  // state summary size when it replaces old history
 	clearAt      = 32000 // tokens: past this (or half the window) old tool output is cleared
-	keepOutputs  = 4     // newest tool outputs always kept whole
+	// keepOutputs: newest tool outputs kept whole in the conversation when
+	// trimming. Older outputs are not lost: the blackboard keeps every
+	// execution record, the rendered per-turn context summarizes them, and the
+	// Box spill files retain the complete raw output for later retrieval.
+	keepOutputs = 2
 	huntSteps    = 10    // left when a hunt hears what is open, if it hasn't wanted to end before
 	huntCalls    = 5     // requests with test accounts that make a turn a hunt
 	clearHead    = 200   // chars a cleared output keeps from its start
 )
+
+// estTokens estimates prompt tokens for a run of messages using the same
+// 4-chars-per-token approximation the context builder applies, so compaction
+// triggers on the actual token budget instead of an arbitrary char threshold.
+func estTokens(msgs []model.Msg) int { return charsTokens(chars(msgs)) }
+
+// charsTokens converts a character count to a conservative token estimate.
+func charsTokens(n int) int { return (n + 3) / 4 }
 
 func (e *Engine) sup() Supervisor {
 	e.supMu.Lock()
@@ -148,6 +161,14 @@ func (e *Engine) sup() Supervisor {
 		}
 		if ds.Domain == "" {
 			ds.Domain = e.intelDomain()
+		}
+		// Wire failure memory lazily on first access so it is available across
+		// NewAttempt() resets. The Engine owns the FailureMemory lifetime.
+		if ds.Failures == nil {
+			if e.failures == nil {
+				e.failures = NewFailureMemory()
+			}
+			ds.Failures = e.failures
 		}
 	}
 	return e.Sup

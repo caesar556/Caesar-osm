@@ -293,7 +293,8 @@ func clearOld(msgs []model.Msg, need int) ([]model.Msg, int) {
 		}
 		cut, freed = append(cut, i), freed+len(m.Content)-clearHead
 	}
-	if freed < need {
+	// need is a token budget; freed is counted in characters, so compare in tokens.
+	if charsTokens(freed) < need {
 		return msgs, 0
 	}
 	out := slices.Clone(msgs)

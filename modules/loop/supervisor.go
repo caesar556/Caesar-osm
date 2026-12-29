@@ -25,6 +25,7 @@ type SupervisorConfig struct {
 	Lessons      []string
 	Memory       *intel.MemoryStore
 	Domain       string
+	Failures     *FailureMemory
 }
 
 // Supervisor guards each tool call against repeats, no-progress loops, hangs, and hard caps.
@@ -54,6 +55,7 @@ type DefaultSupervisor struct {
 	Lessons             []string           // static learned lessons as "name: description"
 	Memory              *intel.MemoryStore // optional persistent memory store for contextual lessons
 	Domain              string             // active engagement domain for memory queries
+	Failures            *FailureMemory     // structured failure memory persisted across compaction/attempts
 
 	now func() time.Time // injectable clock for tests; nil -> time.Now
 
@@ -96,6 +98,7 @@ func (s *DefaultSupervisor) Config() SupervisorConfig {
 		Lessons:      s.Lessons,
 		Memory:       s.Memory,
 		Domain:       s.Domain,
+		Failures:     s.Failures,
 	}
 }
 
@@ -274,6 +277,15 @@ func (s *DefaultSupervisor) Before(name, args string) string {
 	c, bg := supCommand(name, args)
 	sig, isShell := supSignature(name, args)
 
+	// Check structured failure memory: block identical operations that failed
+	// repeatedly without new evidence. This persists across NewAttempt() resets.
+	if s.Failures != nil && sig != "" {
+		if ok, reason := s.Failures.ShouldRetry(name, args); !ok {
+			s.Blocked++
+			return fmt.Sprintf("(not run: %s. Use a different approach.)", reason)
+		}
+	}
+
 	if sig != "" && s.hangs != nil && s.hangs[sig] >= 2 && !bg {
 		s.Blocked++
 		return fmt.Sprintf("(not run: this command timed out %d times already. Use os_exec with background=true and os_proc to monitor it, or narrow the command/target.)", s.hangs[sig])
@@ -345,6 +357,10 @@ func (s *DefaultSupervisor) After(name, args, out string) (string, bool) {
 			}
 			s.hangs[sig]++
 		}
+		// Record in persistent failure memory so the block survives NewAttempt().
+		if s.Failures != nil {
+			s.Failures.Record(name, args, out)
+		}
 		out += "\n(hang detected: command exceeded timeout and its process group was terminated. Increase timeout_seconds for the next run, or use background=true and monitor it with os_proc.)"
 	}
 
@@ -400,6 +416,17 @@ func (s *DefaultSupervisor) After(name, args, out string) (string, bool) {
 				s.seen = map[string]string{}
 			}
 			s.seen[k] = out
+		}
+	}
+
+	// Record non-timeout failures in persistent failure memory so they survive
+	// context compaction and NewAttempt() resets.
+	if s.Failures != nil && !isTimeoutOutput(out) {
+		cat := classifyFailure(out)
+		switch cat {
+		case FailureExploitFailed, FailurePermission, FailureScopeBlocked,
+			FailureInvalidArg, FailureNetworkError, FailureToolError:
+			s.Failures.Record(name, args, out)
 		}
 	}
 

@@ -33,7 +33,7 @@ func (t *Tools) EnableOSEngine() (*osexec.Engine, error) {
 		BwrapPath:           bwrap,
 		HomeDir:             t.Box.Home,
 		SpillDir:            t.Box.Spill,
-		DefaultTimeout:      t.Box.Timeout,
+		DefaultTimeout:      t.Box.Timeout,  // 5 min default; os_exec callers override with timeout_seconds
 		AllowDirectFallback: false,
 		Net:                 t.Box.Net,
 		NetworkWrap: func(ctx context.Context, argv []string) (string, []string, error) {

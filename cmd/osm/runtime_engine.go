@@ -99,6 +99,30 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			// network namespace cannot be started. Never silently use host networking.
 			Policy:  pol,
 			Timeout: 5 * time.Minute,
+			// Per-tool timeout overrides for known long-running security tools.
+			// These are separate from the agent-iteration timeout so a long nmap
+			// or Metasploit run is not terminated by a model-turn context deadline.
+			ToolTimeouts: map[string]time.Duration{
+				"nmap":         20 * time.Minute,
+				"masscan":      20 * time.Minute,
+				"msfconsole":   15 * time.Minute,
+				"sqlmap":       20 * time.Minute,
+				"nikto":        20 * time.Minute,
+				"gobuster":     15 * time.Minute,
+				"ffuf":         15 * time.Minute,
+				"wfuzz":        15 * time.Minute,
+				"hydra":        20 * time.Minute,
+				"john":         30 * time.Minute,
+				"hashcat":      30 * time.Minute,
+				"nuclei":       15 * time.Minute,
+				"wpscan":       15 * time.Minute,
+				"enum4linux":   10 * time.Minute,
+				"enum4linux-ng": 10 * time.Minute,
+				"smbclient":    10 * time.Minute,
+				"rpcclient":    10 * time.Minute,
+				"python3":      10 * time.Minute,
+				"python":       10 * time.Minute,
+			},
 		},
 		Plan:              a.planMode,
 		MaxConcurrent:     4,

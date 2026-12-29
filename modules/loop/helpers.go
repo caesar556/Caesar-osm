@@ -158,6 +158,7 @@ func (e *Engine) startHelper(ctx context.Context, msgs []model.Msg, c tools.Call
 		Lessons:      supCfg.Lessons,
 		Memory:       supCfg.Memory,
 		Domain:       supCfg.Domain,
+		Failures:     supCfg.Failures, // share failure memory with helpers
 		MaxCalls:     helperCalls,
 		MaxTokens:    helperTokens,
 	}

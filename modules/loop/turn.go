@@ -17,7 +17,10 @@ import (
 
 func (e *Engine) attempt(ctx context.Context, resumed bool) (answer, stop string, err error) {
 	task := e.State.Task()
-	if resumed {
+	// The rendered per-turn context already carries the state summary; adding a
+	// second copy here would duplicate executions/findings in every prompt.
+	// Engines without a ContextBuilder still need the summary in the task.
+	if resumed && e.ContextBuilder == nil {
 		task += "\n\n" + e.State.Summary(summaryChars)
 	}
 	if e.Tools != nil {
@@ -114,19 +117,27 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			woken++
 		}
 		if e.Cfg.Ctx > 0 {
-			if est := lastTotal + chars(msgs[since:])/2; est > min(e.Cfg.Ctx/2, clearAt) {
+			// Token-budget-based compaction: provider-reported prompt tokens for
+			// what was already sent, plus a 4-chars-per-token estimate for the
+			// messages added since, compared against the configured context budget.
+			est := lastTotal + estTokens(msgs[since:])
+			if est > min(e.Cfg.Ctx/2, clearAt) {
 				need := est
 				if est > e.Cfg.Ctx-e.reply() {
 					need = 1
 				}
 				if c, n := clearOld(msgs, need); n > 0 {
-					lastTotal = max(lastTotal-(chars(msgs[:since])-chars(c[:since]))/4, 0)
+					lastTotal = max(lastTotal-charsTokens(chars(msgs[:since])-chars(c[:since])), 0)
 					msgs = c
+					est = lastTotal + estTokens(msgs[since:])
 					e.note("[agent] context ~%dk tokens: %d old tool outputs cut to their start, now ~%dk", est/1000, n,
-						(lastTotal+chars(msgs[since:])/2)/1000)
+						(est)/1000)
 				}
 			}
-			if e.Cfg.Ctx > e.reply() && lastTotal+chars(msgs[since:])/2 > e.Cfg.Ctx-e.reply() {
+			// Only compact when clearing did not free enough room: re-check the
+			// estimate after trimming so a budget that already fits is not
+			// replaced by a state summary (an avoidable token cost).
+			if e.Cfg.Ctx > e.reply() && est > e.Cfg.Ctx-e.reply() {
 				msgs, lastTotal, since = e.compact(msgs, true), 0, 0
 				e.note("[agent] context nearly full: old turns replaced by the state summary")
 			}

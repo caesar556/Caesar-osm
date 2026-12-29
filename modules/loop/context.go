@@ -35,8 +35,16 @@ func (e *Engine) withRenderedContext(msgs []model.Msg) []model.Msg {
 	if err != nil || strings.TrimSpace(rendered.Prompt) == "" {
 		return msgs
 	}
+	prompt := rendered.Prompt
+	// Append compact failure summary if there are recorded failures.
+	// Cap at 800 chars so it doesn't dominate the context budget.
+	if e.failures != nil {
+		if summary := e.failures.CompactSummary(800); summary != "" {
+			prompt += "\n\n" + summary
+		}
+	}
 	out := make([]model.Msg, 0, len(msgs)+1)
-	out = append(out, model.Msg{Role: "system", Content: renderedContextMarker + "\n" + rendered.Prompt})
+	out = append(out, model.Msg{Role: "system", Content: renderedContextMarker + "\n" + prompt})
 	for _, msg := range msgs {
 		if msg.Role == "system" && strings.HasPrefix(msg.Content, renderedContextMarker) {
 			continue
@@ -89,6 +97,13 @@ type RenderedContext struct {
 // ContextBuilder builds a priority-ordered prompt from current engagement state.
 type ContextBuilder interface {
 	Render(st *blackboard.State, cov *coverage.Matrix, g *attackgraph.Graph, budget ContextBudget) (RenderedContext, error)
+}
+
+// ContextExtras carries optional engine-level data that the ContextBuilder can
+// include in the rendered prompt. Kept separate from ContextBudget so callers
+// that don't need extras can omit it.
+type ContextExtras struct {
+	Failures *FailureMemory // structured failure memory for do-not-repeat guidance
 }
 
 // PriorityContextBuilder implements the 5-tier truncation priority from 15-MODEL-CONTEXT-MANAGEMENT.md:

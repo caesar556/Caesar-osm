@@ -597,8 +597,9 @@ func TestHookBlocksBeforeTheJail(t *testing.T) {
 	}
 }
 
-// Past half the window, old tool output is cut to its start and the newest 4 stay whole; the caller's messages
+// Past the token budget's clear threshold, old tool output is cut to its start and the newest keepOutputs stay whole; the caller's messages
 // are untouched, load/tasks results and short outputs are kept, and a second pass changes nothing.
+// Clearing frees real tokens, so the turn must NOT also compact into a state summary.
 func TestOldToolOutputIsCleared(t *testing.T) {
 	r := newRig(t, answer("done"))
 	msgs := []model.Msg{{Role: "user", Content: "scan it"}}
@@ -607,7 +608,7 @@ func TestOldToolOutputIsCleared(t *testing.T) {
 		tc.Function.Name, tc.Function.Arguments = name, `{}`
 		return model.Msg{Role: "assistant", ToolCalls: []model.ToolCall{tc}}
 	}
-	big := strings.Repeat("port 80 open\n", 250) // 3250 chars
+	big := strings.Repeat("port 80 open\n", 500) // 6500 chars ≈ 1625 tokens each
 	for i := range 10 {
 		id := fmt.Sprintf("c%d", i)
 		name := map[int]string{0: "load", 1: "tasks"}[i]
@@ -615,6 +616,11 @@ func TestOldToolOutputIsCleared(t *testing.T) {
 	}
 	msgs = append(msgs, call("s", "shell"), model.Msg{Role: "tool", ToolCallID: "s", Content: "short"},
 		model.Msg{Role: "user", Content: "go on"})
+	// Token estimate must sit inside the clearing band: above the reply-room
+	// overflow line (so each cut is worth it) but compacting is not yet forced.
+	if est := estTokens(msgs); est <= 16384-replyRoom || est > 16384 {
+		t.Fatalf("token estimate %d is outside the band this test is about", est)
+	}
 	before := slices.Clone(msgs)
 	if _, a, _, err := r.eng.Turn(context.Background(), msgs); err != nil || a != "done" {
 		t.Fatalf("turn: %q %v", a, err)
@@ -629,12 +635,18 @@ func TestOldToolOutputIsCleared(t *testing.T) {
 			got = append(got, map[bool]string{true: "cut", false: fmt.Sprint(len(c))}[strings.HasSuffix(c, cleared)])
 		}
 	}
-	// load, tasks kept; 5 shell outputs cut; the newest 4 (3 big + the short one) whole
-	if want := "3250 3250 cut cut cut cut cut 3250 3250 3250 5"; strings.Join(got, " ") != want {
+	// load, tasks kept; 7 middle shell outputs cut; the newest tool messages
+	// (the last big output and the short one) stay whole.
+	want := "6500 6500 cut cut cut cut cut cut cut 6500 5"
+	if strings.Join(got, " ") != want {
 		t.Fatalf("tool outputs sent: %v, want %s", got, want)
 	}
-	if !strings.Contains(r.log.String(), "5 old tool outputs cut to their start") {
+	if !strings.Contains(r.log.String(), "7 old tool outputs cut to their start") {
 		t.Fatalf("no note: %s", r.log.String())
+	}
+	// Clearing freed enough tokens: the turn must not have compacted as well.
+	if strings.Contains(r.log.String(), "nearly full") {
+		t.Fatalf("compacted although clearing freed the budget:\n%s", r.log.String())
 	}
 	once, _ := clearOld(msgs, 1)
 	if again, n := clearOld(once, 1); n != 0 || again[3].Content != once[3].Content {
@@ -662,13 +674,16 @@ func TestClearedOutputKeepsTheFacts(t *testing.T) {
 	}
 }
 
+// Token-budget gating: an estimate that still fits the window cuts nothing; once
+// it crosses the reply-room overflow line, every cuttable old output is cleared
+// in one batch, and clearing alone relieves the budget (no "nearly full" compact).
 func TestClearingWaitsForABatch(t *testing.T) {
 	for _, c := range []struct {
 		sizes []int
 		want  string
 	}{
 		{[]int{2000, 2000, 2000, 4000, 4000, 4000, 4000}, "no cut"},
-		{[]int{2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000}, "9 old tool outputs cut"},
+		{[]int{5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000}, "11 old tool outputs cut"},
 	} {
 		r := newRig(t, answer("done"))
 		msgs := []model.Msg{{Role: "user", Content: "scan it"}}
@@ -678,13 +693,16 @@ func TestClearingWaitsForABatch(t *testing.T) {
 			msgs = append(msgs, model.Msg{Role: "assistant", ToolCalls: []model.ToolCall{tc}},
 				model.Msg{Role: "tool", ToolCallID: tc.ID, Content: strings.Repeat("x", n)})
 		}
-		if est := chars(msgs) / 2; est <= 16384/2 || est > 16384-replyRoom {
+		est := estTokens(msgs)
+		if est <= 16384/2 && c.want == "no cut" {
+			// fits comfortably: no branch should act at all
+		} else if est <= 16384-replyRoom || est > 16384 {
 			t.Fatalf("%v: estimate %d is outside the band this test is about", c.sizes, est)
 		}
 		r.eng.Turn(context.Background(), msgs)
 		got := "no cut"
 		if i := strings.Index(r.log.String(), "old tool outputs cut"); i >= 0 {
-			got = r.log.String()[i-2 : i+len("old tool outputs cut")]
+			got = r.log.String()[i-3 : i+len("old tool outputs cut")]
 		}
 		if got != c.want || strings.Contains(r.log.String(), "nearly full") {
 			t.Errorf("%v: %q, want %q\n%s", c.sizes, got, c.want, r.log.String())

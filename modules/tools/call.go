@@ -367,5 +367,8 @@ func (t *Tools) runIn(ctx context.Context, b Box, name, in string, check func(sc
 	if job.Error != "" && code < 0 {
 		return Result{Out: "[BLOCKED] OSM sandbox unavailable: " + strings.TrimSpace(job.Error), Input: in, Blocked: "OSM sandbox unavailable", Exit: code, Took: time.Since(start), ExecutionID: job.JobID}
 	}
+	// Compress verbose scanner output to reduce token consumption.
+	// The full output is already preserved in the spill file via Box.Limit.
+	out = compressToolOutput(name, out)
 	return Result{Out: out, Input: in, Ran: true, Exit: code, Took: time.Since(start), ExecutionID: job.JobID}
 }

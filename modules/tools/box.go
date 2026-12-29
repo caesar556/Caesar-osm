@@ -34,9 +34,10 @@ type Box struct {
 	Env       []string // "K=V" set in the jail besides the basics
 	Spill     string   // where an output longer than MaxOut is saved whole (inside Home, so later calls read it); "" = dropped
 	Net       bool
-	NetReason string        // why network is unavailable/limited in this execution context; empty when Net is available
-	Policy    *scope.Policy // the authorization authority; the netjail reaches only its scope (nil = deny all)
-	Timeout   time.Duration
+	NetReason    string            // why network is unavailable/limited in this execution context; empty when Net is available
+	Policy       *scope.Policy     // the authorization authority; the netjail reaches only its scope (nil = deny all)
+	Timeout      time.Duration     // default foreground execution timeout
+	ToolTimeouts map[string]time.Duration // per-tool timeout overrides; key = tool name (e.g. "nmap", "run_shell")
 	Names     []string          // names under the scope's *.domains to make reachable
 	Headers   map[string]string // the program's: every request carries them
 	Rate      int               // new connections a second at most; 0 = no limit
@@ -57,6 +58,18 @@ func (b Box) scope() scope.Scope {
 		return b.Policy.Scope()
 	}
 	return scope.Scope{}
+}
+
+// TimeoutFor returns the effective timeout for the given tool or command name.
+// It checks ToolTimeouts first, then falls back to Box.Timeout.
+// toolName may be a tool name ("nmap", "run_shell") or a first token of a command.
+func (b Box) TimeoutFor(toolName string) time.Duration {
+	if b.ToolTimeouts != nil {
+		if d, ok := b.ToolTimeouts[toolName]; ok && d > 0 {
+			return d
+		}
+	}
+	return b.Timeout
 }
 
 // JailWorks: bubblewrap with user and network namespaces (Ubuntu 24.04 needs the AppArmor rule agent/setup.sh
@@ -110,7 +123,24 @@ func (b Box) Run(ctx context.Context, argv ...string) (string, int) {
 // RunDetailed returns both the model-facing bounded output and the complete
 // captured output for evidence/audit consumers.
 func (b Box) RunDetailed(ctx context.Context, argv ...string) (string, string, int) {
-	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	// Determine the effective timeout: check if the command's leading binary has
+	// a per-tool timeout override configured.
+	timeout := b.Timeout
+	if b.ToolTimeouts != nil && len(argv) > 0 {
+		// argv[0] may be "bash", "-c", so argv[2] is the actual command.
+		candidate := argv[0]
+		if candidate == "bash" && len(argv) >= 3 {
+			// Extract first token of the shell command.
+			fields := strings.Fields(argv[len(argv)-1])
+			if len(fields) > 0 {
+				candidate = fields[0]
+			}
+		}
+		if d, ok := b.ToolTimeouts[candidate]; ok && d > 0 {
+			timeout = d
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := b.command(ctx, argv...)
 	var out Capped
@@ -131,7 +161,7 @@ func (b Box) RunDetailed(ctx context.Context, argv ...string) (string, string, i
 	full := strings.TrimSpace(out.String())
 	s := b.Limit(strings.TrimSpace(strings.ToValidUTF8(string(out.b), "\uFFFD")), out.lost)
 	if ctx.Err() == context.DeadlineExceeded {
-		limited := strings.TrimSpace(s + fmt.Sprintf("\n(command timed out after %ds and was killed)", int(b.Timeout.Seconds())))
+		limited := strings.TrimSpace(s + fmt.Sprintf("\n(command timed out after %ds and was killed)", int(timeout.Seconds())))
 		return limited, full, code
 	}
 	if s == "" {
