@@ -54,8 +54,18 @@ func (t *Tools) Schema() json.RawMessage {
 	}
 	t.regMu.RUnlock()
 	dir, _ := json.Marshal(t.Box.Dir)
+	workDesc := "working dir " + string(dir[1:len(dir)-1])
+	if len(t.Box.ExtraDirs) > 0 {
+		extra := make([]string, 0, len(t.Box.ExtraDirs))
+		for _, d := range t.Box.ExtraDirs {
+			if enc, err := json.Marshal(d); err == nil {
+				extra = append(extra, string(enc[1:len(enc)-1]))
+			}
+		}
+		workDesc += "; also has full access to: " + strings.Join(extra, ", ")
+	}
 	s := "[" + strings.Join(parts, ", ") + "]"
-	return json.RawMessage(strings.Replace(s, "(working dir /chal)", "(working dir "+string(dir[1:len(dir)-1])+")", 1))
+	return json.RawMessage(strings.Replace(s, "(working dir /chal)", "("+workDesc+")", 1))
 }
 
 type Tools struct {

@@ -48,6 +48,7 @@ func (e *Engine) Discover(ctx context.Context, req DiscoverRequest) EnvInfo {
 		User:           username,
 		WorkDir:        e.cfg.WorkDir,
 		ScriptsDir:     e.cfg.ScriptsDir,
+		ExtraDirs:      slices.Clone(e.cfg.ExtraDirs),
 		Isolation:      e.isolationMode(),
 		BwrapAvailable: e.bwrapOK,
 		PrlimitAvail:   e.prlimitOK,

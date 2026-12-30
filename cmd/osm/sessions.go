@@ -107,9 +107,14 @@ func ListSessions(runsDir string) ([]SessionSummary, error) {
 func CreateSession(
 	runsDir, task, scopeStr string, assets []string,
 ) (id, dir string, st *blackboard.State, al *audit.Log, pol *scope.Policy, err error) {
-	pol, err = scope.ParsePolicy(scopeStr, scope.SourceInvestigation)
-	if err != nil {
-		return "", "", nil, nil, nil, fmt.Errorf("invalid scope %q: %w", scopeStr, err)
+	if scopeStr == "" {
+		// File-only / offline mode: no network scope. All network tools are blocked; local shell runs freely.
+		pol = scope.NewPolicy(scope.Scope{}, scope.SourceInvestigation)
+	} else {
+		pol, err = scope.ParsePolicy(scopeStr, scope.SourceInvestigation)
+		if err != nil {
+			return "", "", nil, nil, nil, fmt.Errorf("invalid scope %q: %w", scopeStr, err)
+		}
 	}
 	id = time.Now().Format("20060102-150405")
 	dir = filepath.Join(runsDir, id)

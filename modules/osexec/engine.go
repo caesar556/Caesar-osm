@@ -48,6 +48,13 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.ScriptsDir == "" {
 		cfg.ScriptsDir = filepath.Join(cfg.HomeDir, ".caesar-scripts")
 	}
+	extra := cfg.ExtraDirs[:0]
+	for _, d := range cfg.ExtraDirs {
+		if abs, err := filepath.Abs(d); err == nil && abs != "" {
+			extra = append(extra, abs)
+		}
+	}
+	cfg.ExtraDirs = extra
 	if cfg.SpillDir == "" {
 		cfg.SpillDir = filepath.Join(cfg.HomeDir, ".caesar-spill")
 	}
@@ -136,7 +143,7 @@ func (e *Engine) nextID(prefix string) string {
 }
 
 func (e *Engine) allowedRoots() []string {
-	return []string{e.cfg.WorkDir, e.cfg.HomeDir, e.cfg.ScriptsDir}
+	return append([]string{e.cfg.WorkDir, e.cfg.HomeDir, e.cfg.ScriptsDir}, e.cfg.ExtraDirs...)
 }
 
 func (e *Engine) resolveTimeout(reqSec int, background bool) time.Duration {
@@ -426,6 +433,11 @@ func (e *Engine) buildCmd(ctx context.Context, cwd string, env, argv []string) (
 		}
 		if e.cfg.ScriptsDir != "" {
 			jail = append(jail, "--bind", e.cfg.ScriptsDir, e.cfg.ScriptsDir)
+		}
+		for _, extra := range e.cfg.ExtraDirs {
+			if extra != "" {
+				jail = append(jail, "--bind", extra, extra)
+			}
 		}
 		jail = append(jail, "--clearenv")
 		for _, kv := range env {

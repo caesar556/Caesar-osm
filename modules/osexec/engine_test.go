@@ -247,3 +247,36 @@ func TestDiscoverEnvironment(t *testing.T) {
 		t.Fatalf("expected missing tool reported, got %+v", info.MissingTools)
 	}
 }
+
+func TestExtraDirsVisibleAndAllowed(t *testing.T) {
+	work := t.TempDir()
+	extra := t.TempDir()
+	if err := os.WriteFile(filepath.Join(extra, "flag.txt"), []byte("flag{test}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Config{
+		WorkDir:             work,
+		ExtraDirs:           []string{extra},
+		AllowDirectFallback: true,
+		DefaultTimeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(eng.Close)
+
+	res := eng.Exec(context.Background(), ExecRequest{
+		Command: "cat flag.txt",
+		Cwd:     extra,
+	})
+	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "flag{test}" {
+		t.Fatalf("expected extra dir to be readable and usable as cwd, got %+v", res)
+	}
+	if eng.bwrapOK && res.Isolation != "bwrap" {
+		t.Fatalf("expected bwrap isolation, got %q", res.Isolation)
+	}
+	info := eng.Discover(context.Background(), DiscoverRequest{})
+	if len(info.ExtraDirs) != 1 || info.ExtraDirs[0] != extra {
+		t.Fatalf("expected extra dir in EnvInfo, got %v", info.ExtraDirs)
+	}
+}

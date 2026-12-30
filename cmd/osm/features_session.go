@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -234,16 +236,407 @@ func copyWorkDir(src, dst string) error {
 	})
 }
 
-// /ctf [URL] [description]
+// /ctf [FILE|DIR|URL] [description]
+//
+// Handles three cases:
+//  1. No argument  — solve the CTF in the current working directory.
+//  2. Local file/dir — extract archives if needed, register every mentioned
+//     directory in extraDirs so the agent can read and write it, and
+//     auto-promote the approval mode to yolo (write/exec calls on a local CTF
+//     sandbox should not require interactive confirmation).
+//  3. URL or free-text — treat the whole arg as the investigation prompt.
+//
+// Local paths may appear anywhere in the description, not only as the first
+// token (e.g. "/ctf solve this ctf linux_chal.tar and here the path
+// /home/bilal/Desktop/bilal").
 func (a *App) handleCTF(ctx context.Context, arg string) {
 	a.mu.Lock()
 	a.activeCTF = true
 	a.mu.Unlock()
-	prompt := strings.TrimSpace(arg)
-	if prompt == "" {
-		prompt = "Solve the CTF challenge in the current working directory and find the flag."
+
+	arg = strings.TrimSpace(arg)
+	resolved := ctfResolvePaths(arg)
+
+	// Register all discovered directories plus cwd so bare /ctf works and the
+	// agent can reach sibling files the user mentioned in the description.
+	dirs := slices.Clone(resolved.extraDirs)
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		dirs = append(dirs, cwd)
 	}
+	a.mu.Lock()
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		abs, err := filepath.Abs(d)
+		if err != nil || slices.Contains(a.extraDirs, abs) {
+			continue
+		}
+		a.extraDirs = append(a.extraDirs, abs)
+	}
+	a.mu.Unlock()
+
+	// File-mode CTFs should not block on approval prompts. Auto-promote to
+	// yolo unless the user has already chosen a stricter explicit mode.
+	if len(resolved.extraDirs) > 0 {
+		if strings.ToLower(a.cfg.ApprovalMode) == "" || strings.ToLower(a.cfg.ApprovalMode) == "auto_safe" {
+			a.cfg.ApprovalMode = "yolo"
+			a.ui.Info("Approval mode automatically set to yolo for local CTF (no network scope).")
+		}
+	}
+
+	prompt := ctfTaskPrompt(resolved.workDir, resolved.prompt)
 	a.StartInvestigation(ctx, prompt, "")
+}
+
+// ctfTaskPrompt builds the investigation prompt for /ctf, preserving the
+// user's wording when present and appending a compact CTF playbook.
+func ctfTaskPrompt(workDir, userPrompt string) string {
+	dir := workDir
+	if dir == "" {
+		dir = "the current working directory"
+	}
+	var b strings.Builder
+	if strings.TrimSpace(userPrompt) != "" {
+		b.WriteString(strings.TrimSpace(userPrompt))
+	} else {
+		fmt.Fprintf(&b, "Solve the CTF challenge in %s and find the flag.", dir)
+	}
+	if listing := ctfFileListing(workDir); listing != "" {
+		fmt.Fprintf(&b, "\n\nInitial file listing (including dotfiles):\n%s", listing)
+	}
+	fmt.Fprintf(&b, `
+
+CTF strategy (challenge files in %s):
+1. Start with a full recursive listing including dotfiles (find %s -maxdepth 8 -ls). Extract every nested archive into its own folder and inspect file types, strings, and executables. Stay inside %s: do not go hunting for the challenge elsewhere on disk.
+2. Try every discovered password against EVERY encrypted archive. Passwords often hide in dotfiles, executable output, or the printable ASCII bytes of noise files (bytes 32..126).
+3. When you find a wordlist (a file with many candidate passwords), run the ENTIRE list against the encrypted archive from disk, never a few hand-picked lines:
+   while IFS= read -r w; do unzip -q -P "$w" -t ARCHIVE.zip >/dev/null 2>&1 && { echo "PASSWORD=$w"; break; }; done < WORDLIST.txt
+   (or use zip2john + john --wordlist=WORDLIST.txt). If the list has a few unusual long entries that share a common substring or suffix, also try those shared parts and variants: planted hints often embed the real password inside longer decoy lines. Check base64, ROT13, hex, and Caesar on anything named pass/password/flag.
+4. Do not cat large files or dump wordlists/binary data into context; use head, grep, or process them on disk with a script.
+5. Attempt a ZipCrypto known-plaintext attack (bkcrack) ONLY with >=12 contiguous known plaintext bytes whose CRC-32 matches an entry's CRC-32; verify the CRC first before running a long attack.
+6. For commands that may exceed the 5-minute foreground timeout, use os_exec with background=true and monitor via os_proc (shell & jobs die with the sandbox).
+7. Report the exact flag once decoded.`, dir, dir, dir)
+	return b.String()
+}
+
+// ctfFileListing returns a compact recursive listing of a local CTF directory,
+// including dotfiles, so the agent starts with exact paths instead of guessing.
+func ctfFileListing(dir string) string {
+	if dir == "" || !fileExists(dir) {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == dir || count >= 60 || b.Len() >= 6000 {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			fmt.Fprintf(&b, "%s/\n", rel)
+		} else if info, err := d.Info(); err == nil {
+			fmt.Fprintf(&b, "%s (%d bytes)\n", rel, info.Size())
+		} else {
+			fmt.Fprintf(&b, "%s\n", rel)
+		}
+		count++
+		return nil
+	})
+	return strings.TrimSpace(b.String())
+}
+
+// ctfPaths holds the local locations discovered in a /ctf request.
+type ctfPaths struct {
+	workDir   string   // primary directory to solve in (archives extracted)
+	extraDirs []string // every directory the agent may read and write
+	prompt    string   // user's description (may be empty)
+}
+
+// ctfResolvePaths scans every word of a /ctf argument for local files or
+// directories, extracts archives, and returns the primary work directory plus
+// all directories the agent should be able to access.
+func ctfResolvePaths(arg string) (res ctfPaths) {
+	workDir, rest := ctfResolveLocalPath(arg)
+	res.prompt = rest
+	if workDir != "" {
+		res.workDir = workDir
+		res.extraDirs = append(res.extraDirs, workDir)
+	}
+	for _, token := range ctfLocalPaths(arg) {
+		fi, err := os.Stat(token)
+		if err != nil {
+			continue
+		}
+		if fi.IsDir() {
+			res.extraDirs = append(res.extraDirs, token)
+			continue
+		}
+		if dest, ok := ctfExtractArchive(token); ok {
+			res.extraDirs = append(res.extraDirs, dest)
+			if res.workDir == "" {
+				res.workDir = dest
+			}
+		} else {
+			res.extraDirs = append(res.extraDirs, filepath.Dir(token))
+		}
+	}
+	// Deduplicate while preserving order.
+	seen := make(map[string]bool, len(res.extraDirs))
+	dirs := res.extraDirs[:0]
+	for _, d := range res.extraDirs {
+		if !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	res.extraDirs = dirs
+	return res
+}
+
+// ctfResolveLocalPath checks whether arg names a local file or directory. If it
+// is an archive (tar, zip, gz, bz2, xz, 7z), it is extracted into a sibling
+// directory and the extracted path is returned. If it is an existing directory,
+// that directory is returned directly. The second return value carries any
+// remaining free-text that should become part of the prompt.
+//
+// A filename or absolute path anywhere in the argument counts, not just the
+// first word, so natural-language requests like "/ctf solve linux_chal.tar in
+// /home/bilal/Desktop/bilal" resolve to the challenge directory.
+//
+// When a bare filename is not found relative to cwd, common locations are tried
+// in order: parent directories of cwd, home directory, ~/Desktop,
+// ~/Downloads, ~/Documents, ~/ctf, and ~/challenges.
+//
+// Returns ("", arg) when arg contains no local path (URL or plain text).
+func ctfResolveLocalPath(arg string) (workDir, rest string) {
+	if arg == "" {
+		return "", ""
+	}
+	fields := strings.Fields(arg)
+	candidate := cleanCTFToken(fields[0])
+	if isCTFURL(candidate) {
+		return "", arg
+	}
+
+	found := ""
+	firstIsPath := ctfLooksLikePath(candidate) || ctfExistsRelative(candidate)
+	if firstIsPath {
+		found = ctfFindCandidate(candidate)
+	}
+	if found == "" {
+		// Even when the first word looks like a path, a later token may be the
+		// real one (e.g. a relative archive name followed by its directory).
+		// The first word is description, not a path: look for a path later in
+		// the text and keep the user's full wording as the prompt.
+		for _, tok := range fields[1:] {
+			if !ctfLooksLikePath(tok) {
+				continue
+			}
+			if p := ctfFindCandidate(cleanCTFToken(tok)); p != "" {
+				found = p
+				return ctfWorkDirFor(found), arg
+			}
+		}
+	}
+	if found == "" {
+		return "", arg
+	}
+
+	extra := ""
+	if len(fields) > 1 {
+		extra = strings.Join(fields[1:], " ")
+	}
+	return ctfWorkDirFor(found), extra
+}
+
+func ctfWorkDirFor(found string) string {
+	if fi, err := os.Stat(found); err == nil && fi.IsDir() {
+		return found
+	}
+	if dest, ok := ctfExtractArchive(found); ok {
+		return dest
+	}
+	// Non-archive file: expose its parent directory.
+	return filepath.Dir(found)
+}
+
+func isCTFURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+func cleanCTFToken(s string) string {
+	s = strings.Trim(s, "\"'")
+	return strings.TrimRight(s, ".,;:!?)]}>")
+}
+
+// ctfLooksLikePath keeps ordinary prose words from matching same-named files
+// in the search roots (e.g. "cat" matching a directory called cat).
+func ctfLooksLikePath(s string) bool {
+	if strings.ContainsAny(s, "/\\") || strings.HasPrefix(s, ".") {
+		return true
+	}
+	if ext := strings.ToLower(filepath.Ext(s)); ext != "" && len(ext) <= 10 {
+		return true
+	}
+	return strings.ContainsAny(s, "_-0123456789")
+}
+
+func ctfExistsRelative(s string) bool {
+	abs, err := filepath.Abs(s)
+	return err == nil && !filepath.IsAbs(s) && fileExists(abs)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// ctfLocalPaths returns every existing local path mentioned anywhere in arg.
+func ctfLocalPaths(arg string) (paths []string) {
+	seen := map[string]bool{}
+	for _, raw := range strings.Fields(arg) {
+		tok := cleanCTFToken(raw)
+		if tok == "" || isCTFURL(tok) {
+			continue
+		}
+		if !ctfLooksLikePath(tok) && !ctfExistsRelative(tok) {
+			continue
+		}
+		found := ctfFindCandidate(tok)
+		if found != "" && !seen[found] {
+			seen[found] = true
+			paths = append(paths, found)
+		}
+	}
+	return paths
+}
+
+// ctfFindCandidate locates an existing path for name. It first resolves
+// relative to cwd, then walks up parent directories, then checks common
+// user directories (home, Desktop, Downloads, Documents, ctf, challenges).
+func ctfFindCandidate(name string) string {
+	// 1. Absolute path or cwd-relative path.
+	if abs, err := filepath.Abs(name); err == nil && fileExists(abs) {
+		return abs
+	}
+	// Only do broader search when candidate has no directory component
+	// (i.e. the user typed a plain filename, not a path like ../foo/bar).
+	if filepath.Base(name) != name {
+		return ""
+	}
+	// 2. Walk parent directories of cwd.
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+			check := filepath.Join(dir, name)
+			if fileExists(check) {
+				return check
+			}
+		}
+	}
+	// 3. Common user directories.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	for _, base := range []string{
+		home,
+		filepath.Join(home, "Desktop"),
+		filepath.Join(home, "Downloads"),
+		filepath.Join(home, "Documents"),
+		filepath.Join(home, "ctf"),
+		filepath.Join(home, "challenges"),
+	} {
+		check := filepath.Join(base, name)
+		if fileExists(check) {
+			return check
+		}
+		// Also check one level deep (e.g. ~/Desktop/bilal/linux_chal.tar).
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			deep := filepath.Join(base, e.Name(), name)
+			if fileExists(deep) {
+				return deep
+			}
+		}
+	}
+	return ""
+}
+
+// ctfExtractArchive extracts a supported archive into a sibling directory and
+// returns that directory. It returns ("", false) when the file is not a known
+// archive or extraction failed.
+func ctfExtractArchive(abs string) (string, bool) {
+	lower := strings.ToLower(abs)
+	var argv []string
+	switch {
+	case strings.HasSuffix(lower, ".tar") ||
+		strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") ||
+		strings.HasSuffix(lower, ".tar.bz2") || strings.HasSuffix(lower, ".tbz2") ||
+		strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz") ||
+		strings.HasSuffix(lower, ".tar.zst"):
+		argv = []string{"tar", "-xf", abs}
+	case strings.HasSuffix(lower, ".zip"):
+		// Empty password prevents unzip from blocking on an interactive prompt
+		// for encrypted archives; the agent can crack them later.
+		argv = []string{"unzip", "-o", "-P", "", abs}
+	case strings.HasSuffix(lower, ".7z"):
+		argv = []string{"7z", "x", abs, "-y"}
+	default:
+		return "", false
+	}
+	dest := ctfExtractDir(abs)
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return "", false
+	}
+	argv = append(argv, archiveExtractTarget(argv[0], dest)...)
+	if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
+		// Extraction failed; fall back to the archive's own directory so the
+		// agent can still try to work with the raw file.
+		_ = out
+		return "", false
+	}
+	return dest, true
+}
+
+func archiveExtractTarget(tool, dest string) []string {
+	switch tool {
+	case "tar":
+		return []string{"-C", dest}
+	case "unzip":
+		return []string{"-d", dest}
+	case "7z":
+		return []string{"-o" + dest}
+	}
+	return nil
+}
+
+// ctfExtractDir returns the path where an archive should be extracted.
+// It strips common archive suffixes and uses that as the destination name.
+func ctfExtractDir(archivePath string) string {
+	base := filepath.Base(archivePath)
+	for _, sfx := range []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tar", ".zip", ".7z"} {
+		if strings.HasSuffix(strings.ToLower(base), sfx) {
+			base = base[:len(base)-len(sfx)]
+			break
+		}
+	}
+	return filepath.Join(filepath.Dir(archivePath), base)
 }
 
 // /clip

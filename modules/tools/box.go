@@ -29,6 +29,7 @@ const MaxOut = 3000 // chars of tool output the model sees (ctf/env.py)
 // this host are visible. The eval path runs in ctf/env.py's docker box instead; upgrade to a minimal rootfs.
 type Box struct {
 	Dir, Home string
+	ExtraDirs []string // additional directories the model may read and write (e.g. a challenge file outside cwd)
 	Hide      []string
 	Show      []string
 	Env       []string // "K=V" set in the jail besides the basics
@@ -210,7 +211,13 @@ func (b Box) command(ctx context.Context, argv ...string) *exec.Cmd {
 	for _, p := range b.Show {
 		jail = append(jail, "--ro-bind-try", p, p)
 	}
-	jail = append(jail, "--bind", b.Dir, b.Dir, "--bind", b.Home, b.Home, "--clearenv", "--setenv", "HOME", b.Home)
+	jail = append(jail, "--bind", b.Dir, b.Dir, "--bind", b.Home, b.Home)
+	for _, extra := range b.ExtraDirs {
+		if extra != "" {
+			jail = append(jail, "--bind", extra, extra)
+		}
+	}
+	jail = append(jail, "--clearenv", "--setenv", "HOME", b.Home)
 	jail = append(jail, nucleiBinds(b.Home)...)
 	if b.Home != "" { // scans need a word list, and few machines have one
 		if !exists(filepath.Join(b.Home, "words.txt")) {

@@ -22,18 +22,19 @@ type boxWorker struct {
 }
 
 type boxJob struct {
-	Dir     string            `json:"dir"`
-	Home    string            `json:"home"`
-	Hide    []string          `json:"hide,omitempty"`
-	Show    []string          `json:"show,omitempty"`
-	Env     []string          `json:"env,omitempty"`
-	Spill   string            `json:"spill,omitempty"`
-	Net     bool              `json:"net,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Rate    int               `json:"rate,omitempty"`
-	Deny    int               `json:"deny,omitempty"`
-	Timeout time.Duration     `json:"timeout,omitempty"`
-	Args    []string          `json:"args"`
+	Dir       string            `json:"dir"`
+	Home      string            `json:"home"`
+	ExtraDirs []string          `json:"extra_dirs,omitempty"`
+	Hide      []string          `json:"hide,omitempty"`
+	Show      []string          `json:"show,omitempty"`
+	Env       []string          `json:"env,omitempty"`
+	Spill     string            `json:"spill,omitempty"`
+	Net       bool              `json:"net,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Rate      int               `json:"rate,omitempty"`
+	Deny      int               `json:"deny,omitempty"`
+	Timeout   time.Duration     `json:"timeout,omitempty"`
+	Args      []string          `json:"args"`
 }
 
 type osExecJob struct {
@@ -92,7 +93,7 @@ func (worker boxWorker) Execute(ctx context.Context, job execution.Job) executio
 	if err := json.Unmarshal(job.Payload, &req); err != nil {
 		return execution.Result{JobID: job.ID, Worker: job.Worker, State: execution.Failed, ExitCode: -1, Error: "invalid box job: " + err.Error()}
 	}
-	b := Box{Dir: req.Dir, Home: req.Home, Hide: req.Hide, Show: req.Show, Env: req.Env, Policy: worker.policy,
+	b := Box{Dir: req.Dir, Home: req.Home, ExtraDirs: req.ExtraDirs, Hide: req.Hide, Show: req.Show, Env: req.Env, Policy: worker.policy,
 		Spill: req.Spill, Net: req.Net, Headers: req.Headers, Rate: req.Rate, Deny: req.Deny, Timeout: req.Timeout}
 	start := time.Now()
 	out, full, code := b.RunDetailed(ctx, req.Args...)
@@ -132,7 +133,7 @@ func (t *Tools) executionOrchestrator() *execution.Orchestrator {
 }
 
 func (t *Tools) executeBox(ctx context.Context, b Box, name, in string, check func(scope.Scope) error, argv ...string) execution.Result {
-	payload, _ := json.Marshal(boxJob{Dir: b.Dir, Home: b.Home, Hide: b.Hide, Show: b.Show, Env: b.Env,
+	payload, _ := json.Marshal(boxJob{Dir: b.Dir, Home: b.Home, ExtraDirs: b.ExtraDirs, Hide: b.Hide, Show: b.Show, Env: b.Env,
 		Spill: b.Spill, Net: b.Net, Headers: b.Headers, Rate: b.Rate, Deny: b.Deny, Timeout: b.Timeout, Args: argv})
 	investigation := ""
 	if t.Extra != nil {

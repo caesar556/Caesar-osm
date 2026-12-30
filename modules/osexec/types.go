@@ -40,6 +40,7 @@ type Config struct {
 	// without this wrapper is rejected so os_exec cannot inherit host networking.
 	NetworkWrap func(context.Context, []string) (string, []string, error)
 	Policy      *scope.Policy
+	ExtraDirs   []string // additional readable/writable directories (e.g. local CTF challenge)
 	Hide        []string
 	Show        []string
 	Env         []string
@@ -167,6 +168,7 @@ type EnvInfo struct {
 	User           string     `json:"user,omitempty"`
 	WorkDir        string     `json:"work_dir"`
 	ScriptsDir     string     `json:"scripts_dir"`
+	ExtraDirs      []string   `json:"extra_dirs,omitempty"`
 	Isolation      string     `json:"isolation"`
 	BwrapAvailable bool       `json:"bwrap_available"`
 	PrlimitAvail   bool       `json:"prlimit_available"`

@@ -33,7 +33,7 @@ func (t *Tools) EnableOSEngine() (*osexec.Engine, error) {
 		BwrapPath:           bwrap,
 		HomeDir:             t.Box.Home,
 		SpillDir:            t.Box.Spill,
-		DefaultTimeout:      t.Box.Timeout,  // 5 min default; os_exec callers override with timeout_seconds
+		DefaultTimeout:      t.Box.Timeout, // 5 min default; os_exec callers override with timeout_seconds
 		AllowDirectFallback: false,
 		Net:                 t.Box.Net,
 		NetworkWrap: func(ctx context.Context, argv []string) (string, []string, error) {
@@ -41,10 +41,11 @@ func (t *Tools) EnableOSEngine() (*osexec.Engine, error) {
 			b.Net = true
 			return b.netCommandFinal(ctx, argv)
 		},
-		Policy: t.Policy(),
-		Hide:   t.Box.Hide,
-		Show:   t.Box.Show,
-		Env:    t.Box.Env,
+		Policy:    t.Policy(),
+		ExtraDirs: t.Box.ExtraDirs,
+		Hide:      t.Box.Hide,
+		Show:      t.Box.Show,
+		Env:       t.Box.Env,
 	})
 	if err != nil {
 		return nil, err

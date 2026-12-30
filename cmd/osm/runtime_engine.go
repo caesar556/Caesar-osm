@@ -92,17 +92,25 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		}
 	}
 
+	// fileOnlyMode: no network scope is set (pure local-file CTF or --work-dir investigation).
+	// In this mode Net must be false so run_shell / os_exec go through the plain bwrap path
+	// instead of the netjail path, which blocks all network jobs when scope is empty.
+	fileOnlyMode := pol == nil || pol.Scope().Empty()
+
 	t := &tools.Tools{
 		Box: tools.Box{
-			Dir:  cwd,
-			Home: filepath.Join(dir, "jail-home"),
+			Dir:       cwd,
+			Home:      filepath.Join(dir, "jail-home"),
+			ExtraDirs: a.extraDirs,
 			// Keep the host home out of the jailed host view. The active work
 			// directory and per-session jail home are separately bound writable.
 			Hide: []string{
 				home, cwd, filepath.Join(dir, "jail-home"),
 			},
 			Show: pathDirectories(os.Getenv("PATH")),
-			Net:  true,
+			// Net=true only when there is an actual scope to enforce. With no scope
+			// the netjail blocks every command with "network job has no active scope".
+			Net: !fileOnlyMode,
 			// Network-capable tool calls fail closed inside Box when the scoped
 			// network namespace cannot be started. Never silently use host networking.
 			Policy:  pol,
@@ -111,25 +119,25 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			// These are separate from the agent-iteration timeout so a long nmap
 			// or Metasploit run is not terminated by a model-turn context deadline.
 			ToolTimeouts: map[string]time.Duration{
-				"nmap":         20 * time.Minute,
-				"masscan":      20 * time.Minute,
-				"msfconsole":   15 * time.Minute,
-				"sqlmap":       20 * time.Minute,
-				"nikto":        20 * time.Minute,
-				"gobuster":     15 * time.Minute,
-				"ffuf":         15 * time.Minute,
-				"wfuzz":        15 * time.Minute,
-				"hydra":        20 * time.Minute,
-				"john":         30 * time.Minute,
-				"hashcat":      30 * time.Minute,
-				"nuclei":       15 * time.Minute,
-				"wpscan":       15 * time.Minute,
-				"enum4linux":   10 * time.Minute,
+				"nmap":          20 * time.Minute,
+				"masscan":       20 * time.Minute,
+				"msfconsole":    15 * time.Minute,
+				"sqlmap":        20 * time.Minute,
+				"nikto":         20 * time.Minute,
+				"gobuster":      15 * time.Minute,
+				"ffuf":          15 * time.Minute,
+				"wfuzz":         15 * time.Minute,
+				"hydra":         20 * time.Minute,
+				"john":          30 * time.Minute,
+				"hashcat":       30 * time.Minute,
+				"nuclei":        15 * time.Minute,
+				"wpscan":        15 * time.Minute,
+				"enum4linux":    10 * time.Minute,
 				"enum4linux-ng": 10 * time.Minute,
-				"smbclient":    10 * time.Minute,
-				"rpcclient":    10 * time.Minute,
-				"python3":      10 * time.Minute,
-				"python":       10 * time.Minute,
+				"smbclient":     10 * time.Minute,
+				"rpcclient":     10 * time.Minute,
+				"python3":       10 * time.Minute,
+				"python":        10 * time.Minute,
 			},
 		},
 		Plan:              a.planMode,
@@ -205,6 +213,10 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	maxSteps := a.cfg.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = 40
+	}
+	// Local CTF chains often need many enumerate/decode/crack steps.
+	if a.activeCTF && maxSteps < 60 {
+		maxSteps = 60
 	}
 	execCaps := execProv.Capabilities()
 	ctxTokens := execCaps.ContextTokens

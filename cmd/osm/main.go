@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ func run(args []string) int {
 	promptFlag := fs.String("prompt", "", "run one natural-language investigation prompt non-interactively")
 	modeFlag := fs.String("mode", "", "override approval mode (ask | auto_safe | yolo)")
 	versionFlag := fs.Bool("version", false, "print version and exit")
+	workDirFlag := fs.String("work-dir", "", "extra directory (outside cwd) the agent may read and write")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -100,6 +102,20 @@ func run(args []string) int {
 	}
 
 	app := NewApp(cfg, cfgPath, runsDir, ui)
+
+	if *workDirFlag != "" {
+		abs, err := filepath.Abs(*workDirFlag)
+		if err != nil {
+			ui.Err("Invalid --work-dir: " + err.Error())
+			return 2
+		}
+		app.extraDirs = []string{abs}
+		// File-only mode: no network scope, nothing risky to approve. Default to yolo
+		// unless the user already set a mode explicitly.
+		if *modeFlag == "" && cfg.ApprovalMode == "" {
+			cfg.ApprovalMode = "yolo"
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

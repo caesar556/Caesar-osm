@@ -169,16 +169,36 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 
 	if st == nil {
 		scopeStr := cmp.Or(explicitScope, a.pendingScope)
-		extractedScope, assets := ExtractTargetsFromPrompt(prompt)
-		if scopeStr == "" {
-			scopeStr = extractedScope
-		}
-		if scopeStr == "" {
-			a.ui.Warn("No target or scope found in your request. Specify a domain, IP, CIDR, or URL (e.g. \"Investigate example.com\") or use /scope <target>.")
-			return
-		}
-		if len(assets) == 0 {
-			assets = strings.Split(scopeStr, ",")
+		// File-mode: no network scope needed when the user pointed at a local
+		// directory or invoked /ctf (which runs in the local CTF sandbox).
+		a.mu.Lock()
+		hasExtraDirs := len(a.extraDirs) > 0
+		isCTF := a.activeCTF
+		a.mu.Unlock()
+		var assets []string
+		if isCTF {
+			// Never infer a network scope from CTF prompts or file listings:
+			// filenames like f4p.bin look like domains to the target extractor.
+			scopeStr, assets = "", nil
+		} else {
+			extractedScope, foundAssets := ExtractTargetsFromPrompt(prompt)
+			if scopeStr == "" {
+				scopeStr = extractedScope
+			}
+			if scopeStr == "" && !hasExtraDirs {
+				a.ui.Warn("No target or scope found in your request. Specify a domain, IP, CIDR, or URL (e.g. \"Investigate example.com\") or use /scope <target>.")
+				return
+			}
+			if scopeStr == "" {
+				// Offline/file-only session: never promote filename-like words
+				// in the description to network assets.
+				assets = nil
+			} else {
+				assets = foundAssets
+				if len(assets) == 0 {
+					assets = strings.Split(scopeStr, ",")
+				}
+			}
 		}
 		id, dir, newSt, al, pol, err := CreateSession(a.runsDir, prompt, scopeStr, assets)
 		if err != nil {
@@ -269,7 +289,10 @@ func (a *App) RunSingleShot(ctx context.Context, prompt, explicitScope string) i
 
 	if explicitScope == "" && !hasSession && !hasPendingScope {
 		extractedScope, _ := ExtractTargetsFromPrompt(prompt)
-		if extractedScope == "" {
+		a.mu.Lock()
+		hasExtraDirs := len(a.extraDirs) > 0
+		a.mu.Unlock()
+		if extractedScope == "" && !hasExtraDirs {
 			a.StartChat(ctx, prompt)
 			return 0
 		}

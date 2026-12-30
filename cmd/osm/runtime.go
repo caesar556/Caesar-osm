@@ -38,6 +38,7 @@ type App struct {
 	cfgPath string
 	runsDir string
 	ui      *UI
+	extraDirs []string // extra readable/writable dirs from --work-dir flags
 
 	mu                  sync.Mutex
 	sessionID           string
@@ -340,7 +341,7 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 
 	if !hasSession && !hasPendingScope {
 		extractedScope, _ := ExtractTargetsFromPrompt(input)
-		if extractedScope == "" {
+		if extractedScope == "" && len(a.extraDirs) == 0 {
 			a.StartChat(ctx, input)
 			return false, 0
 		}

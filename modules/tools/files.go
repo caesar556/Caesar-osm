@@ -52,7 +52,7 @@ func (t *Tools) resolve(p string) (string, error) {
 		}
 		q, rest = parent, filepath.Join(filepath.Base(q), rest)
 	}
-	for _, root := range []string{t.Box.Dir, t.Box.Home} {
+	for _, root := range append([]string{t.Box.Dir, t.Box.Home}, t.Box.ExtraDirs...) {
 		if r, err := filepath.EvalSymlinks(root); err == nil && root != "" && (q == r || strings.HasPrefix(q, r+"/")) {
 			return q, nil
 		}

@@ -243,6 +243,33 @@ func TestJailSeesNoSecrets(t *testing.T) {
 	}
 }
 
+func TestJailSeesExtraDirsInsideHiddenHome(t *testing.T) {
+	home := t.TempDir()
+	work := filepath.Join(home, "work")
+	extra := filepath.Join(home, "ctf", "challenge")
+	jailHome := filepath.Join(home, "jail")
+	for _, d := range []string{work, extra, jailHome} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(extra, ".pass.txt"), []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tl := newTools(t, false)
+	tl.Box = Box{
+		Dir:       work,
+		Home:      jailHome,
+		Hide:      []string{home},
+		ExtraDirs: []string{extra, filepath.Join(home, "ctf")},
+		Timeout:   10 * time.Second,
+	}
+	r := call(tl, "run_shell", map[string]string{"command": "cat " + extra + "/.pass.txt"})
+	if !strings.Contains(r.Out, "1234") {
+		t.Fatalf("extra dir was not visible in the jail: %q", r.Out)
+	}
+}
+
 func TestLongOutputIsSavedWhole(t *testing.T) {
 	tl := newTools(t, false)
 	tl.Box.Spill = filepath.Join(tl.Box.Home, "out")
