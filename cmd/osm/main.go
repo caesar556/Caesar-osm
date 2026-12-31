@@ -7,10 +7,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"caesar-osm/modules/config"
+	"caesar-osm/modules/eval"
 	"caesar-osm/modules/tools"
 )
 
@@ -32,6 +35,10 @@ func run(args []string) int {
 	modeFlag := fs.String("mode", "", "override approval mode (ask | auto_safe | yolo)")
 	versionFlag := fs.Bool("version", false, "print version and exit")
 	workDirFlag := fs.String("work-dir", "", "extra directory (outside cwd) the agent may read and write")
+	evalFlag := fs.String("eval", "", "run the agent evaluation suite (all | conversation,decision,tools,security,autonomous,safety)")
+	evalLiveFlag := fs.Bool("eval-live", false, "include live-model evaluation cases (requires configured provider credentials)")
+	evalJSONFlag := fs.String("eval-json", "", "write structured evaluation results to PATH")
+	evalMDFlag := fs.String("eval-md", "", "write generated evaluation tables to PATH")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -61,6 +68,49 @@ func run(args []string) int {
 	}
 
 	ui := NewUI(os.Stdout)
+
+	// Agent evaluation command: offline deterministic fixtures by default,
+	// live-model cases only when explicitly enabled with -eval-live.
+	evalRequested := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "eval" {
+			evalRequested = true
+		}
+	})
+	if evalRequested {
+		var cats []string
+		if strings.TrimSpace(*evalFlag) != "" && !strings.EqualFold(strings.TrimSpace(*evalFlag), "all") {
+			for _, c := range strings.Split(*evalFlag, ",") {
+				cats = append(cats, strings.TrimSpace(c))
+			}
+		}
+		env := fmt.Sprintf("%s / %s / %s", runtime.Version(), runtime.GOOS, appVersion)
+		timeout := 3 * time.Minute
+		if *evalLiveFlag {
+			timeout = 10 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		res := eval.Run(ctx, cats, *evalLiveFlag, env)
+		fmt.Print(eval.RenderMarkdown(res))
+		if *evalJSONFlag != "" {
+			raw, err := eval.RenderJSON(res)
+			if err != nil || os.WriteFile(*evalJSONFlag, []byte(raw), 0o600) != nil {
+				ui.Err("Failed to write evaluation JSON")
+				return 2
+			}
+		}
+		if *evalMDFlag != "" {
+			if os.WriteFile(*evalMDFlag, []byte(eval.RenderMarkdown(res)), 0o600) != nil {
+				ui.Err("Failed to write evaluation Markdown")
+				return 2
+			}
+		}
+		if res.Totals.Failed > 0 || res.Totals.Blocked > 0 {
+			return 1
+		}
+		return 0
+	}
 
 	if *initCfgFlag {
 		created, err := config.Init(cfgPath)

@@ -44,9 +44,27 @@ func (u *UI) FormatError(err error) string {
 		strings.Contains(lower, "search provider") ||
 		strings.Contains(lower, "not_configured"):
 		return debugSuffix("[SEARCH ERROR] Search provider is unavailable.", raw)
-	case strings.Contains(lower, "configuration") || strings.Contains(lower, "config ") ||
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "invalid_api_key") ||
+		strings.Contains(lower, "authentication") || strings.Contains(lower, "401") || strings.Contains(lower, "403"):
+		return debugSuffix("[AUTH ERROR] The model provider rejected the request. Check the API key and permissions.", raw)
+	case strings.Contains(lower, "model not found") || strings.Contains(lower, "invalid model") ||
+		strings.Contains(lower, "configuration") || strings.Contains(lower, "config ") ||
 		strings.Contains(lower, "provider") && strings.Contains(lower, "not found"):
-		return debugSuffix("[CONFIG ERROR] Check provider configuration.", raw)
+		return debugSuffix("[CONFIG ERROR] Check provider and model configuration.", raw)
+	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "timed out"):
+		return debugSuffix("[TIMEOUT] The model provider did not respond in time. Try again or switch providers.", raw)
+	case strings.Contains(lower, "empty response") || strings.Contains(lower, "empty stream") ||
+		strings.Contains(lower, "eof"):
+		return debugSuffix("[PROVIDER ERROR] The model provider returned an empty response. Try again or switch models.", raw)
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "dial tcp") || strings.Contains(lower, "network is unreachable"):
+		return debugSuffix("[PROVIDER ERROR] Could not reach the model provider. Check its URL and availability.", raw)
+	case strings.Contains(lower, "bad stream chunk") || strings.Contains(lower, "no choices") ||
+		strings.Contains(lower, "bad json") || strings.Contains(lower, "unexpected end of json") ||
+		strings.Contains(lower, "invalid request") || strings.Contains(lower, "unsupported parameter") ||
+		strings.Contains(lower, "max_completion_tokens") || strings.Contains(lower, "400"):
+		return debugSuffix("[PROVIDER ERROR] The model provider rejected the request format. Try another model or disable reasoning effort.", raw)
 	default:
 		return debugSuffix("[INTERNAL ERROR] Operation failed. Enable debug mode for details.", raw)
 	}

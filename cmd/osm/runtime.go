@@ -8,6 +8,7 @@ import (
 	"caesar-osm/modules/caido"
 	"caesar-osm/modules/config"
 	"caesar-osm/modules/intel"
+	"caesar-osm/modules/intent"
 	"caesar-osm/modules/loop"
 	"caesar-osm/modules/model"
 	"caesar-osm/modules/recon"
@@ -22,6 +23,10 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+func init() {
+	intent.TargetExtractor = ExtractTargetsFromPrompt
+}
 
 const defaultTargetRequestRate = 10 // requests/packets per second when the engagement has no explicit rate.
 
@@ -280,17 +285,33 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 		return false, 0
 	}
 
-	// If an investigation is currently running, queue the instruction or handle inline intent.
+	cls := a.classifyInput(input)
+	a.mu.Lock()
+	a.lastPrompt = input
+	a.mu.Unlock()
+
+	// Explicit stop is honored whether an investigation is running or idle.
+	if cls.Kind == intent.KindStop {
+		if !a.CancelActive() {
+			a.ui.Info("No active investigation running.")
+		}
+		return false, 0
+	}
+
+	// If an investigation is currently running, distinguish conversational
+	// messages and informational questions from instructions that actually
+	// change the investigation. A greeting must never be injected into the
+	// task stream or cancel an active run.
 	if a.running.Load() {
-		lower := strings.ToLower(input)
-		switch {
-		case lower == "pause" || lower == "stop" || lower == "cancel":
-			if !a.CancelActive() {
-				a.ui.Info("No active investigation running.")
-			}
+		switch cls.Kind {
+		case intent.KindGreeting, intent.KindGoodbye, intent.KindSmalltalk:
+			a.runConversationAside(ctx, input, false)
 			return false, 0
-		case lower == "status" || lower == "what is the status?" || lower == "progress":
+		case intent.KindStatus:
 			a.showStatus()
+			return false, 0
+		case intent.KindQuestion, intent.KindExplainFindings:
+			a.runConversationAside(ctx, input, intent.NeedsResearchTools(cls, input))
 			return false, 0
 		default:
 			a.queueInbox(input)
@@ -300,7 +321,7 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 	}
 
 	// Natural-language intent routing when idle.
-	lower := strings.ToLower(strings.TrimSpace(input))
+	lower := strings.ToLower(input)
 	switch {
 	case lower == "exit" || lower == "quit":
 		return true, 0
@@ -323,31 +344,50 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 		return false, 0
 	}
 
-	// Casual greetings/smalltalk always get a natural human-like conversational reply.
-	if isConversationalGreeting(input) {
+	// Conversational and informational turns never start an investigation,
+	// even when a session is active or a scope is pending.
+	switch cls.Kind {
+	case intent.KindGreeting, intent.KindGoodbye, intent.KindSmalltalk,
+		intent.KindQuestion, intent.KindExplainFindings, intent.KindClarification,
+		intent.KindChangeTask:
+		a.StartChatWithIntent(ctx, input, cls)
+		return false, 0
+	case intent.KindStatus:
+		if a.state != nil {
+			a.showStatus()
+			return false, 0
+		}
+		a.StartChatWithIntent(ctx, input, cls)
+		return false, 0
+	case intent.KindReport:
+		a.generateReport("")
+		return false, 0
+	case intent.KindContinue:
 		a.mu.Lock()
-		a.lastPrompt = input
+		hasSession := a.state != nil
 		a.mu.Unlock()
-		a.StartChat(ctx, input)
+		if !hasSession {
+			a.StartChatWithIntent(ctx, input, cls)
+			return false, 0
+		}
+		a.StartInvestigation(ctx, input, "")
 		return false, 0
 	}
 
-	// If no session is active and no target/scope is present, talk naturally like a human assistant.
-	a.mu.Lock()
-	hasSession := a.state != nil
-	hasPendingScope := a.pendingScope != ""
-	a.lastPrompt = input
-	a.mu.Unlock()
-
-	if !hasSession && !hasPendingScope {
-		extractedScope, _ := ExtractTargetsFromPrompt(input)
-		if extractedScope == "" && len(a.extraDirs) == 0 {
-			a.StartChat(ctx, input)
+	// Missing target for an investigation: ask for essential information
+	// instead of guessing a scope or starting an unrelated workflow.
+	if cls.Kind == intent.KindInvestigation && cls.NeedsClarification {
+		a.mu.Lock()
+		hasPendingScope := a.pendingScope != ""
+		hasExtraDirs := len(a.extraDirs) > 0
+		a.mu.Unlock()
+		if !hasPendingScope && !hasExtraDirs {
+			a.ui.Warn("No target or scope found in your request. Specify a domain, IP, CIDR, or URL (e.g. \"Investigate example.com\") or use /scope <target>.")
 			return false, 0
 		}
 	}
 
-	// Default: natural-language investigation or follow-up!
-	a.StartInvestigation(ctx, input, "")
+	// Default: natural-language investigation or follow-up.
+	a.StartInvestigationWithIntent(ctx, input, "", cls.Supersedes)
 	return false, 0
 }

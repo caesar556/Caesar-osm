@@ -157,6 +157,12 @@ func (a *App) handleSlash(ctx context.Context, input string) (exit bool, code in
 
 // StartInvestigation initializes or continues an investigation from natural language and runs it asynchronously.
 func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope string) {
+	a.StartInvestigationWithIntent(ctx, prompt, explicitScope, false)
+}
+
+// StartInvestigationWithIntent behaves like StartInvestigation, except that
+// supersedes=true replaces the current objective instead of appending a task.
+func (a *App) StartInvestigationWithIntent(ctx context.Context, prompt, explicitScope string, supersedes bool) {
 	if a.running.Load() {
 		a.queueInbox(prompt)
 		return
@@ -226,7 +232,12 @@ func (a *App) StartInvestigation(ctx context.Context, prompt, explicitScope stri
 			st.ClearPendingDestructive()
 			_ = st.Save()
 		}
-		st.AddTask(prompt)
+		if supersedes {
+			st.SetTask(prompt)
+			st.SetTasks(nil)
+		} else {
+			st.AddTask(prompt)
+		}
 		_ = st.Save()
 		if requestedExportParent != "" {
 			a.mu.Lock()

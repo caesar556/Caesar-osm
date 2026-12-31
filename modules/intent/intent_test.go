@@ -1,0 +1,93 @@
+package intent
+
+import (
+	"testing"
+)
+
+func TestClassifyCoreIntents(t *testing.T) {
+	cases := []struct {
+		input string
+		ctx   Context
+		want  Kind
+	}{
+		{"hi", Context{}, KindGreeting},
+		{"Hello, OSM!", Context{}, KindGreeting},
+		{"hey there", Context{}, KindGreeting},
+		{"good morning", Context{}, KindGreeting},
+		{"How are you?", Context{}, KindGreeting},
+		{"hi", Context{ActiveSession: true, Running: true}, KindGreeting},
+		{"bye", Context{}, KindGoodbye},
+		{"see you later", Context{}, KindGoodbye},
+		{"thanks!", Context{}, KindSmalltalk},
+		{"okay", Context{}, KindSmalltalk},
+		{"what is SSRF?", Context{}, KindQuestion},
+		{"explain SQL injection", Context{}, KindQuestion},
+		{"search on web about Next.js 15 cve", Context{}, KindQuestion},
+		{"Can you search for CVEs affecting PHP 5?", Context{}, KindQuestion},
+		{"Investigate example.com", Context{}, KindInvestigation},
+		{"https://app.example.com/api", Context{}, KindInvestigation},
+		{"scan 10.0.0.5 for open ports", Context{}, KindInvestigation},
+		{"Stop", Context{ActiveSession: true, Running: true}, KindStop},
+		{"stop the investigation", Context{ActiveSession: true}, KindStop},
+		{"status", Context{ActiveSession: true}, KindStatus},
+		{"What have you found?", Context{ActiveSession: true}, KindStatus},
+		{"explain the previous findings", Context{ActiveSession: true, HasFindings: true}, KindExplainFindings},
+		{"generate a report", Context{ActiveSession: true}, KindReport},
+		{"continue", Context{ActiveSession: true}, KindContinue},
+		{"keep going", Context{ActiveSession: true, Running: true}, KindContinue},
+		{"instead, check 10.0.0.9", Context{ActiveSession: true}, KindInvestigation},
+		{"switch to a new objective", Context{ActiveSession: true}, KindChangeTask},
+		{"", Context{}, KindClarification},
+		{"   ", Context{}, KindClarification},
+		{"/status", Context{}, KindCommand},
+		{"!ls -la", Context{}, KindCommand},
+		{"exit", Context{}, KindCommand},
+	}
+	for _, tc := range cases {
+		got := Classify(tc.input, tc.ctx)
+		if got.Kind != tc.want {
+			t.Errorf("Classify(%q, %+v).Kind = %q (reason=%q), want %q", tc.input, tc.ctx, got.Kind, got.Reason, tc.want)
+		}
+	}
+}
+
+func TestClassifyConstraintsAndResearchTools(t *testing.T) {
+	cases := []struct {
+		input      string
+		wantNoTool bool
+		wantTools  bool
+	}{
+		{"hi", false, false},
+		{"thanks", false, false},
+		{"what is SSRF?", false, true},
+		{"Can you search for CVEs affecting PHP 5?", false, true},
+		{"explain SSRF without running any tools", true, false},
+		{"do not scan example.com, just describe what SSRF is", true, false},
+		{"no tools, explain XSS", true, false},
+		{"read-only analysis of CVE-2024-1234", false, true},
+	}
+	for _, tc := range cases {
+		res := Classify(tc.input, Context{})
+		if res.Constraints.NoTools != tc.wantNoTool {
+			t.Errorf("Classify(%q).NoTools = %v, want %v", tc.input, res.Constraints.NoTools, tc.wantNoTool)
+		}
+		if got := NeedsResearchTools(res, tc.input); got != tc.wantTools {
+			t.Errorf("NeedsResearchTools(%q) = %v, want %v (kind=%s)", tc.input, got, tc.wantTools, res.Kind)
+		}
+	}
+}
+
+func TestClassifyMissingTargetSupersedes(t *testing.T) {
+	res := Classify("scan for open ports", Context{})
+	if res.Kind != KindInvestigation || !res.NeedsClarification {
+		t.Fatalf("expected investigation needing clarification, got %+v", res)
+	}
+	res = Classify("instead, investigate example.com", Context{ActiveSession: true})
+	if !res.Supersedes || res.Kind != KindInvestigation {
+		t.Fatalf("expected superseding investigation, got %+v", res)
+	}
+	res = Classify("how do I stop a scan?", Context{})
+	if res.Kind != KindQuestion {
+		t.Fatalf("question about stopping should not be classified as a stop command, got %+v", res)
+	}
+}

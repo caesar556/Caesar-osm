@@ -282,6 +282,17 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		sup.Spend(rep.GenTokens)
 		m := rep.Msg
 		m.Content, m.Reasoning = cut(m.Content), cut(m.Reasoning)
+		if strings.TrimSpace(m.Content) == "" && strings.TrimSpace(m.Reasoning) != "" {
+			// Some reasoning-style providers put the final answer in the
+			// reasoning field with an empty content slot. Surface a bounded
+			// form as the answer instead of ending the step with empty text.
+			raw := strings.TrimSpace(m.Reasoning)
+			runes := []rune(raw)
+			if len(runes) > 4000 {
+				raw = string(runes[:4000])
+			}
+			m.Content, m.Reasoning = raw, ""
+		}
 		var calls []tools.Call
 		for _, c := range m.ToolCalls {
 			calls = append(calls, tools.Call{Name: c.Function.Name, Args: c.Function.Arguments})
@@ -559,34 +570,28 @@ func (e *Engine) filterSchema(raw json.RawMessage, drop map[string]bool) json.Ra
 	return b
 }
 
-// fallbackExecutorReply completes one executor step through the configured role
-// gateway's executor provider. When the executor provider is a FallbackProvider,
-// only the secondary is tried so a primary that is rate-limited does not block
-// the step again. This lets a persistent primary outage (rate limit or quota
-// exhaustion) degrade the run to the secondary instead of ending the investigation.
+// fallbackExecutorReply completes one executor step through a genuinely distinct
+// secondary provider configured as a role fallback. Retrying the very same
+// client that just failed would mask a provider error as a "role fallback"
+// success instead of reporting it accurately.
 func (e *Engine) fallbackExecutorReply(ctx context.Context, msgs []model.Msg, schema json.RawMessage, p model.Params) (model.Reply, bool) {
 	if e == nil || e.Gateway == nil {
 		return model.Reply{}, false
 	}
 	prov := e.Gateway.For(model.RoleExecutor)
-	if prov == nil {
+	var fallback model.Provider
+	if fp, ok := prov.(*model.FallbackProvider); ok && fp != nil {
+		fallback = fp.Secondary
+	} else if cp, ok := prov.(*model.ClientProvider); ok && cp != nil && cp.Client != nil {
+		// A role gateway wrapping the same failed client is not a fallback.
+		if e.Model == nil || (cp.Client != e.Model && cp.Client.URL != e.Model.URL) {
+			fallback = cp
+		}
+	}
+	if fallback == nil {
 		return model.Reply{}, false
 	}
-	// If the executor is a FallbackProvider (primary + secondary), call only the
-	// secondary so a rate-limited primary doesn't block this step a second time.
-	if fp, ok := prov.(*model.FallbackProvider); ok {
-		if fp == nil || fp.Secondary == nil {
-			return model.Reply{}, false
-		}
-		rep, err := fp.Secondary.Complete(ctx, msgs, schema, p)
-		if err != nil {
-			return model.Reply{}, false
-		}
-		e.markTokens(rep.PromptTokens + rep.GenTokens)
-		e.note("[agent] primary executor provider failed; completed this step through the configured role fallback")
-		return rep, true
-	}
-	rep, err := prov.Complete(ctx, msgs, schema, p)
+	rep, err := fallback.Complete(ctx, msgs, schema, p)
 	if err != nil {
 		return model.Reply{}, false
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"caesar-osm/modules/intent"
 	"caesar-osm/modules/model"
 	"caesar-osm/modules/tools"
 	"cmp"
@@ -25,24 +26,76 @@ Style & tone:
 - If the user wants to run an active security investigation, let them know they can simply name a domain, IP, CIDR, or URL (for example, "Investigate example.com") or set a scope with /scope <target>.
 - IMPORTANT: In this conversational mode you do NOT have shell or filesystem tools attached. NEVER invent, guess, or fabricate directory listings, file contents, command outputs, or scan results. If the user asks to run a local shell command (such as ls, pwd, cat), tell them to prefix it with ! (for example: !ls) or start an investigation.`
 
-// isConversationalGreeting returns true for short casual greetings/smalltalk that should
-// be answered conversationally even when an investigation session is already active.
-func isConversationalGreeting(input string) bool {
-	s := strings.ToLower(strings.TrimSpace(input))
-	s = strings.TrimRight(s, "!?.,")
-	switch s {
-	case "hi", "hello", "hey", "yo", "sup", "hola", "salam", "assalamualaikum",
-		"good morning", "good afternoon", "good evening",
-		"how are you", "how r u", "whats up", "what's up",
-		"who are you", "what are you", "thanks", "thank you", "thx", "ty", "ok", "okay", "cool", "nice":
-		return true
+// classifyInput interprets a natural-language message against the current
+// conversation and investigation state. It makes no response or tool decisions
+// itself: callers route to the appropriate surface, and the model generates text.
+func (a *App) classifyInput(input string) intent.Result {
+	a.mu.Lock()
+	ctx := intent.Context{
+		ActiveSession: a.state != nil,
+		Running:       a.running.Load(),
+		PendingScope:  a.pendingScope != "",
+		HasFindings:   a.state != nil && len(a.state.Findings()) > 0,
 	}
-	return false
+	a.mu.Unlock()
+	return intent.Classify(input, ctx)
+}
+
+// buildConversationSystem constructs the chat persona from the live session
+// state on every conversational turn, so scope, status, findings, and provider
+// context never go stale after an investigation or provider switch.
+func (a *App) buildConversationSystem(cls intent.Result) string {
+	sys := conversationalSystemPrompt
+	a.mu.Lock()
+	st, pol, id := a.state, a.policy, a.sessionID
+	provider, modelID := a.cfg.ActiveProvider, ""
+	if p, ok := a.cfg.Providers[provider]; ok {
+		modelID = p.Model
+	}
+	a.mu.Unlock()
+	sys += fmt.Sprintf("\n\nCurrent provider: %s (%s).", provider, cmp.Or(modelID, "default"))
+	if st != nil && pol != nil {
+		snap := st.Snapshot()
+		sys += fmt.Sprintf("\nActive session: %s (scope: %s, status: %s, steps: %d, findings: %d).",
+			id, pol.Scope().String(), snap.Status, snap.Steps, len(snap.Findings))
+	}
+	if cls.Constraints.NoTools {
+		sys += "\nUser constraint: do NOT run tools or execute commands for this reply; answer from existing context only."
+	}
+	if cls.Constraints.ReadOnly {
+		sys += "\nUser constraint: read-only analysis; do not propose or perform active exploitation."
+	}
+	return sys
+}
+
+// refreshChatContext updates the pinned chat system prompt after a provider or
+// session-state change without discarding conversation history or session state.
+func (a *App) refreshChatContext() {
+	a.mu.Lock()
+	hasSystem := len(a.chatMsgs) > 0 && a.chatMsgs[0].Role == "system"
+	a.mu.Unlock()
+	if !hasSystem {
+		return
+	}
+	sys := a.buildConversationSystem(intent.Result{})
+	a.mu.Lock()
+	if len(a.chatMsgs) > 0 && a.chatMsgs[0].Role == "system" {
+		a.chatMsgs[0].Content = sys
+	}
+	a.mu.Unlock()
 }
 
 // StartChat runs a conversational LLM turn without requiring a target or scope.
 // It streams tokens via EventBus and maintains multi-turn history in a.chatMsgs.
 func (a *App) StartChat(ctx context.Context, input string) {
+	a.StartChatWithIntent(ctx, input, a.classifyInput(input))
+}
+
+// StartChatWithIntent runs one conversational turn using a pre-computed intent
+// classification. Tool schemas are attached only to informational questions
+// that need current/version-specific research, never to greetings or turns where
+// the user explicitly prohibited tool execution.
+func (a *App) StartChatWithIntent(ctx context.Context, input string, cls intent.Result) {
 	bus := NewEventBus()
 	gw, _, execCfg, err := a.cfg.BuildGateway(
 		bus.ModelStreamer(),
@@ -58,14 +111,12 @@ func (a *App) StartChat(ctx context.Context, input string) {
 	a.attachGatewayUsage(gw)
 	defer a.ui.StopActivity()
 
+	sys := a.buildConversationSystem(cls)
 	a.mu.Lock()
-	if len(a.chatMsgs) == 0 {
-		sys := conversationalSystemPrompt
-		if a.state != nil && a.policy != nil {
-			sys += fmt.Sprintf("\n\nActive session: %s (scope: %s, status: %s).",
-				a.sessionID, a.policy.Scope().String(), a.state.Status())
-		}
-		a.chatMsgs = append(a.chatMsgs, model.Msg{Role: "system", Content: sys})
+	if len(a.chatMsgs) == 0 || a.chatMsgs[0].Role != "system" {
+		a.chatMsgs = append([]model.Msg{{Role: "system", Content: sys}}, a.chatMsgs...)
+	} else {
+		a.chatMsgs[0].Content = sys
 	}
 	a.chatMsgs = append(a.chatMsgs, model.Msg{Role: "user", Content: input})
 	msgs := make([]model.Msg, len(a.chatMsgs))
@@ -79,6 +130,7 @@ func (a *App) StartChat(ctx context.Context, input string) {
 	if maxTok <= 0 {
 		maxTok = 4096 // safe default: enough for a conversational reply
 	}
+	toolsEnabled := intent.NeedsResearchTools(cls, input)
 	a.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -101,7 +153,7 @@ func (a *App) StartChat(ctx context.Context, input string) {
 	msgs, answer, err := a.completeChat(runCtx, gw.For("executor"), msgs, model.Params{
 		MaxTokens: maxTok,
 		Effort:    effort,
-	}, bus)
+	}, bus, toolsEnabled)
 	if err != nil {
 		bus.EmitCritical(UIEvent{Kind: EvDone, Err: err})
 		return
@@ -121,6 +173,17 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		a.ui.Warn("Usage: /btw <question>")
+		return
+	}
+	a.runConversationAside(ctx, question, true)
+}
+
+// runConversationAside answers an informational or social message while an
+// investigation is active. It never cancels, queues, or mutates investigation
+// state; tool schemas are only attached when allowResearch is true.
+func (a *App) runConversationAside(ctx context.Context, question string, allowResearch bool) {
+	question = strings.TrimSpace(question)
+	if question == "" {
 		return
 	}
 
@@ -143,7 +206,7 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	var msgs []model.Msg
 	msgs = append(msgs, model.Msg{
 		Role:    "system",
-		Content: "You are Caesar OSM answering a quick side question (/btw). Be concise, direct, and helpful. For current, unfamiliar, or version-specific technical/security questions, use the public web research tools when available, read primary sources, and include source URLs. These tools do public research only; they do not test targets.",
+		Content: "You are Caesar OSM answering a brief side remark without changing the active investigation. Be natural, concise, and direct. For current, unfamiliar, or version-specific technical/security questions, use the public web research tools when available, read primary sources, and include source URLs. These tools do public research only; they do not test targets.",
 	})
 	if a.state != nil {
 		snap := a.state.Snapshot()
@@ -176,7 +239,7 @@ func (a *App) runBTW(ctx context.Context, question string) {
 	msgs, answer, err := a.completeChat(ctx, gw.For("executor"), msgs, model.Params{
 		MaxTokens: maxTok,
 		Effort:    "low",
-	}, bus)
+	}, bus, allowResearch)
 	if err != nil {
 		bus.EmitCritical(UIEvent{Kind: EvDone, Err: err})
 		return
@@ -331,12 +394,27 @@ func chatUserQuestion(msgs []model.Msg) string {
 	return ""
 }
 
-// completeChat attaches only read-only public research tools to conversational turns.
-// It does not expose shell, target, or exploit tools in free-form chat.
+// completeChat attaches only read-only public research tools to conversational
+// turns that need them. It never exposes shell, target, or exploit tools in
+// free-form chat. Synthetic [osm] nudges stay in the model request only and are
+// stripped from the conversation history returned to the caller.
 func (a *App) completeChat(
 	ctx context.Context, provider model.Provider, msgs []model.Msg,
-	params model.Params, bus *EventBus,
-) ([]model.Msg, string, error) {
+	params model.Params, bus *EventBus, toolsEnabled bool,
+) (out []model.Msg, answer string, err error) {
+	defer func() {
+		if len(out) == 0 {
+			return
+		}
+		clean := make([]model.Msg, 0, len(out))
+		for _, m := range out {
+			if m.Role == "user" && strings.HasPrefix(strings.TrimSpace(m.Content), "[osm]") {
+				continue
+			}
+			clean = append(clean, m)
+		}
+		out = clean
+	}()
 	if provider == nil {
 		return msgs, "", fmt.Errorf("model provider is unavailable")
 	}
@@ -367,7 +445,7 @@ func (a *App) completeChat(
 	var researchTools *tools.Tools
 	var cleanup func()
 	var schema json.RawMessage
-	if provider.Capabilities().NativeToolCalling {
+	if toolsEnabled && provider.Capabilities().NativeToolCalling {
 		if dir, err := os.MkdirTemp("", "caesar-osm-chat-research-"); err == nil {
 			cfg := a.cfg.WebResearch
 			researchTools = &tools.Tools{Extra: &tools.Extra{
@@ -496,10 +574,24 @@ func (a *App) completeChat(
 				msgs = append(msgs, model.Msg{Role: "user", Content: nudge})
 				continue
 			}
+			if strings.TrimSpace(msg.Content) == "" {
+				return msgs, "", fmt.Errorf("model provider returned an empty response after %d retries", emptyReplies)
+			}
 			return msgs, msg.Content, nil
 		}
 		if researchTools == nil {
-			return msgs, msg.Content, nil
+			if strings.TrimSpace(msg.Content) != "" {
+				return msgs, msg.Content, nil
+			}
+			// The model emitted a tool call even though conversational mode has
+			// no tools attached. Give it one plain-text nudge, then fail honestly
+			// instead of silently returning an empty reply.
+			if emptyReplies < 2 {
+				emptyReplies++
+				msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] Tools are unavailable in conversational mode. Answer in plain text without calling a tool."})
+				continue
+			}
+			return msgs, "", fmt.Errorf("model requested unavailable tool %q in conversational mode", msg.ToolCalls[0].Function.Name)
 		}
 		bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Searching the web..."})
 		limitReached := false

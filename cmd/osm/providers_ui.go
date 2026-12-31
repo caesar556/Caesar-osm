@@ -63,6 +63,14 @@ var providerPresets = []providerPreset{
 		Note:    "hosted · Anthropic",
 	},
 	{
+		Name:    "gemini",
+		Type:    "openai-compatible",
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		KeyEnv:  "GEMINI_API_KEY",
+		Default: "gemini-2.0-flash",
+		Note:    "hosted · Google Gemini",
+	},
+	{
 		Name:    "ollama",
 		Type:    "openai-compatible",
 		BaseURL: "http://127.0.0.1:11434/v1",
@@ -301,6 +309,7 @@ func (a *App) activateProviderModel(prov, modelID string, ctxTokens int) {
 			return
 		}
 	}
+	a.refreshChatContext()
 	a.ui.Success(fmt.Sprintf("Switched active provider to %q (%s)", prov, p.Model))
 }
 
@@ -454,5 +463,6 @@ func (a *App) saveConnectedProvider(name, ptype, baseURL, modelName, apiKey, key
 			return
 		}
 	}
+	a.refreshChatContext()
 	a.ui.Success(fmt.Sprintf("Configured and activated provider %q (%s @ %s)", name, p.Model, p.BaseURL))
 }
