@@ -22,6 +22,7 @@ const (
 	KindSmalltalk      Kind = "smalltalk"        // acknowledgements, thanks, short banter
 	KindQuestion       Kind = "question"         // informational/security question, no target action
 	KindInvestigation  Kind = "investigation"    // explicit or implied active investigation
+	KindCTF            Kind = "ctf"              // local/offline CTF challenge to solve autonomously
 	KindContinue       Kind = "continue"         // continue existing investigation
 	KindStop           Kind = "stop"             // stop/pause active work
 	KindStatus         Kind = "status"           // progress/status query
@@ -103,7 +104,13 @@ var (
 		"passive only", "no exploitation", "no exploit",
 	}
 
-	actionRE = regexp.MustCompile(`(?i)\b(?:investigate|scan|enumerate|probe|test|check|exploit|attack|fuzz|crawl|map|brute\s*force|bruteforce|assess|pentest|pen\s*test|pwn|compromise|breach|run\s+(?:nmap|nuclei|masscan|sqlmap|nikto|ffuf|gobuster|curl|msfconsole)|find\s+(?:vulnerabilities|vulns|bugs|open\s+ports|subdomains|endpoints)|look\s+for\s+(?:vulnerabilities|vulns|bugs)|discover\s+(?:hosts|ports|services|endpoints|subdomains)|analyze\s+target|target)\b`)
+	actionRE = regexp.MustCompile(`(?i)\b(?:investigate|scan|enumerate|probe|test|check|exploit|attack|fuzz|crawl|map|brute\s*force|bruteforce|assess|pentest|pen\s*test|pwn|compromise|breach|solve|crack|decompile|disassemble|reverse\s*engineer|unpack|extract\s+(?:the\s+)?flag|run\s+(?:nmap|nuclei|masscan|sqlmap|nikto|ffuf|gobuster|curl|msfconsole)|find\s+(?:vulnerabilities|vulns|bugs|open\s+ports|subdomains|endpoints|the\s+flag)|look\s+for\s+(?:vulnerabilities|vulns|bugs|the\s+flag)|discover\s+(?:hosts|ports|services|endpoints|subdomains)|analyze\s+target|target)\b`)
+
+	// Local CTF / challenge solving requests: route to the /ctf workflow so
+	// the autonomous investigation runs in the local file sandbox instead of
+	// the conversational chat path.
+	ctfRequestRE = regexp.MustCompile(`(?i)\b(?:ctf|challenge|flag|r0t4t0r|teaserbutton)\b`)
+	localFileRefRE = regexp.MustCompile(`(?i)(?:\.exe|\.elf|\.bin|\.apk|\.zip|\.rar|\.tar|\.gz|\.py|\.txt|/home/|/tmp/|\bpath\b|\bfolder\b|\bdirectory\b|\bin\s+this\b|\bthis\s+ctf\b)`)
 
 	questionStartRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:what(?:'s|\s+is|\s+are|\s+does|\s+did)?|who(?:'s|\s+is)?|why(?:'s|\s+is|\s+does|\s+did)?|how(?:'s|\s+do|\s+does|\s+did|\s+can|\s+would|\s+should|\s+to)?|when|where|which|whose|is|are|do|does|did|can|could|would|should|will|tell\s+me|explain|describe|define|compare|summarize|summarise|search\s+(?:the\s+)?web|look\s+up|research|whats)\b`)
 
@@ -242,6 +249,14 @@ func Classify(input string, ctx Context) Result {
 	// Explicit tool prohibition keeps the request conversational even when a target appears.
 	if cons.NoTools {
 		return Result{Kind: KindQuestion, Confidence: 0.9, Constraints: cons, Reason: "explicit no-tool constraint"}
+	}
+
+	// Solving a CTF / challenge + a local file or flag mention is an autonomous
+	// file-mode task, not smalltalk and not a chat-only question.
+	if !strings.HasSuffix(s, "?") && ctfRequestRE.MatchString(s) &&
+		(localFileRefRE.MatchString(s) || actionRE.MatchString(s) || strings.Contains(lower, "solve") || strings.Contains(lower, "crack")) {
+		return Result{Kind: KindCTF, Confidence: 0.95, Constraints: cons,
+			Reason: "CTF/challenge solve request with local file or flag objective"}
 	}
 
 	// Action verb + target (or pending/current scope) means an active investigation.

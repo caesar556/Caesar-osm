@@ -16,6 +16,102 @@ import (
 	"time"
 )
 
+// newSingleShotStreamServer returns an OpenAI-compatible SSE mock that
+// streams reply as the final assistant content.
+func newSingleShotStreamServer(t *testing.T, reply string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []map[string]any{
+			{
+				"choices": []map[string]any{{
+					"index": 0, "delta": map[string]any{"role": "assistant", "content": reply},
+				}},
+			},
+			{
+				"choices": []map[string]any{{
+					"index": 0, "delta": map[string]any{"content": ""}, "finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 12},
+			},
+		}
+		for _, ch := range chunks {
+			b, _ := json.Marshal(ch)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+}
+
+// singleShotApp builds an app wired to the SSE mock with isolated config and
+// runs directories.
+func singleShotApp(t *testing.T, srv *httptest.Server) (*App, string) {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return NewApp(cfg, cfgPath, filepath.Join(tmpDir, "runs"), NewUI(&bytes.Buffer{})), filepath.Join(tmpDir, "runs")
+}
+
+func TestSingleShotExtractsScopeWithoutExplicitScope(t *testing.T) {
+	srv := newSingleShotStreamServer(t, "Investigation complete for example.com.")
+	defer srv.Close()
+	app, runsDir := singleShotApp(t, srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// No -scope flag: the natural-language prompt alone must route to a scoped
+	// investigation, never to chat or the CTF workflow.
+	code := app.RunSingleShot(ctx, "Start investigating example.com", "")
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d", code)
+	}
+	app.mu.Lock()
+	activeCTF := app.activeCTF
+	app.mu.Unlock()
+	if activeCTF {
+		t.Fatal("ordinary investigation prompt must not activate CTF mode")
+	}
+	sessions, err := ListSessions(runsDir)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("expected 1 persisted investigation session, got %+v (err=%v)", sessions, err)
+	}
+	if sessions[0].Scope != "example.com" {
+		t.Fatalf("expected scope example.com extracted from the prompt, got %q", sessions[0].Scope)
+	}
+}
+
+func TestSingleShotScopelessInvestigationFailsLoudly(t *testing.T) {
+	var outBuf bytes.Buffer
+	app := NewApp(config.DefaultConfig(), "", t.TempDir(), NewUI(&outBuf))
+
+	code := app.RunSingleShot(context.Background(), "scan for open ports", "")
+	if code != 2 {
+		t.Fatalf("scopeless investigation must exit non-zero in one-shot mode, got %d; output:\n%s", code, outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "No target or scope found") {
+		t.Fatalf("expected scope warning, got:\n%s", outBuf.String())
+	}
+	if app.state != nil {
+		t.Fatal("scopeless investigation must not create a session or fall into chat")
+	}
+}
+
 func TestNaturalLanguageSingleShotWorkflow(t *testing.T) {
 	// Mock OpenAI-compatible SSE streaming server.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

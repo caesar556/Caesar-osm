@@ -371,6 +371,9 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 	case intent.KindReport:
 		a.generateReport("")
 		return false, 0
+	case intent.KindCTF:
+		a.handleCTF(ctx, input)
+		return false, 0
 	case intent.KindContinue:
 		a.mu.Lock()
 		hasSession := a.state != nil

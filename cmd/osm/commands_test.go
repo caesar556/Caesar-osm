@@ -166,6 +166,22 @@ func TestNonInteractiveApprovalWithoutInputDeniesImmediately(t *testing.T) {
 	}
 }
 
+func TestPrivilegedInstallApprovalBypassesYolo(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApprovalMode = "yolo"
+	app := NewApp(cfg, "", t.TempDir(), NewUI(&bytes.Buffer{}))
+	// Non-interactive yolo: privileged install must still reach the approval
+	// prompt and be denied when no input is available (no silent auto-approve).
+	ask := app.makeAskFunc()
+	if ask(context.Background(), "tool_ensure", "PRIVILEGED_INSTALL nmap: apt-get install -y nmap") {
+		t.Fatal("yolo mode must not auto-approve system-level installation")
+	}
+	req := buildApprovalRequest("yolo", "tool_ensure", "PRIVILEGED_INSTALL nmap: apt-get install -y nmap", true)
+	if !req.Drastic || req.AllowSess {
+		t.Fatalf("privileged install must be drastic and non-session-allowable: %+v", req)
+	}
+}
+
 func TestUIDeduplicatesStreamedToolOutputAndFormatsBusy(t *testing.T) {
 	var buf bytes.Buffer
 	ui := NewUI(&buf)

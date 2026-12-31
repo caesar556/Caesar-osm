@@ -96,6 +96,32 @@ const ownerCheck = "On the server, compare the object's owner with the logged-in
 
 var kinds = []kind{
 	{
+		id: "rce", cwe: "CWE-78", score: "9.8", vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		re:             regexp.MustCompile(`(?i)\b(?P<vuln>vsftpd\s*2\.3\.4\s*backdoor|remote\s*code\s*execution|rce|command\s*injection|os\s*command\s*injection|distcc|samba[^\n]*?usermap|unrealircd[^\n]*?backdoor)\b`),
+		requiredFields: []string{"vuln"},
+		title:          "Remote Code Execution: $vuln",
+		impact:         "An unauthenticated remote attacker can execute arbitrary commands as root on the target system.",
+		fix:            "Upgrade or remove the vulnerable service. Apply vendor patches and restrict network access to this port.",
+		steps: []string{
+			"Identify the vulnerable service: $vuln.",
+			"Send the exploit payload to the service's listening port.",
+			"Commands execute on the remote host as the service user (often root).",
+		},
+	},
+	{
+		id: "open-port", cwe: "CWE-200", score: "5.3", vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+		re:             regexp.MustCompile(`(?i)^port\s+(?P<port>\d+)`),
+		requiredFields: []string{"port"},
+		title:          "Exposed Network Service on Port $port",
+		impact:         "The service on this port is reachable from the network and may expose attack surface.",
+		fix:            "Restrict access to this port using firewall rules. Ensure the service is patched and hardened.",
+		steps: []string{
+			"Connect to the target on port $port.",
+			"Identify the service and version.",
+			"Check for known vulnerabilities in the identified service.",
+		},
+	},
+	{
 		id: "idor-read", cwe: "CWE-639", score: "6.5", vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
 		re:             regexp.MustCompile(`^IDOR: (?P<who>\S+) can read (?P<whose>\S+)'s private data at (?P<method>GET) (?P<url>\S+)`),
 		requiredFields: []string{"who", "whose", "method", "url"},
@@ -343,12 +369,27 @@ func FromClaims(claims []evidence.Claim, obs []evidence.Obs) ([]Finding, []evide
 	return out, verdicts
 }
 
+func findingScope(k kind, val map[string]string) (where, target string) {
+	if val["url"] != "" {
+		return val["method"] + " " + shape(val["url"]), val["url"]
+	}
+	// Non-HTTP kinds (ports, service RCE) have no URL or method: use the
+	// captured identity so distinct ports/vulnerabilities stay separate.
+	if val["port"] != "" {
+		return "port " + val["port"], "port " + val["port"]
+	}
+	if vuln := strings.TrimSpace(strings.ToLower(val["vuln"])); vuln != "" {
+		return vuln, vuln
+	}
+	return k.id, k.id
+}
+
 func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID string, e blackboard.Exec, reviewerStatus, correlationID string) {
-	where := val["method"] + " " + shape(val["url"])
+	where, target := findingScope(k, val)
 	if i := slices.IndexFunc(*out, func(f Finding) bool { return f.Kind == k.id && f.Where == where }); i >= 0 {
 		(*out)[i].Claims = append((*out)[i].Claims, claimText)
-		if !slices.Contains((*out)[i].URLs, val["url"]) {
-			(*out)[i].URLs = append((*out)[i].URLs, val["url"])
+		if target != "" && !slices.Contains((*out)[i].URLs, target) {
+			(*out)[i].URLs = append((*out)[i].URLs, target)
 		}
 		if (*out)[i].CorrelationID == "" {
 			(*out)[i].CorrelationID = correlationID
@@ -362,8 +403,14 @@ func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID
 		"$url", val["url"],
 		"$view", val["view"],
 		"$field", val["field"],
+		"$port", val["port"],
+		"$vuln", val["vuln"],
 		"$request", request(val, e.Input),
 	)
+	urls := []string{}
+	if target != "" {
+		urls = append(urls, target)
+	}
 	f := Finding{
 		CorrelationID:  correlationID,
 		Title:          r.Replace(k.title),
@@ -373,7 +420,7 @@ func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID
 		Score:          k.score,
 		Vector:         k.vector,
 		Where:          where,
-		URLs:           []string{val["url"]},
+		URLs:           urls,
 		Impact:         r.Replace(k.impact),
 		Fix:            k.fix,
 		Claims:         []string{claimText},

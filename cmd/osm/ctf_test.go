@@ -307,6 +307,96 @@ func TestCTFStartsWithoutNetworkScope(t *testing.T) {
 	_ = app.CancelActive()
 }
 
+func TestNaturalLanguageCTFRequestStartsInvestigation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: "+string(mustJSON(map[string]any{
+			"id": "1", "object": "chat.completion.chunk",
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "working"}}},
+		}))+"\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+	cfg.ActiveProvider = "local"
+	cfg.MaxSteps = 2
+
+	tmp := t.TempDir()
+	var out bytes.Buffer
+	app := NewApp(cfg, filepath.Join(tmp, "config.json"), filepath.Join(tmp, "runs"), NewUI(&out))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	app.HandleInput(ctx, "I want solve this ctf TeaserButton.exe in path "+tmp+" and give me the flag")
+	if strings.Contains(out.String(), "don't have direct access") || strings.Contains(out.String(), "No target or scope found") {
+		t.Fatalf("free-text CTF request was misrouted to chat:\n%s", out.String())
+	}
+	app.mu.Lock()
+	st := app.state
+	active := app.activeCTF
+	mode := app.cfg.ApprovalMode
+	app.mu.Unlock()
+	if !active || st == nil {
+		t.Fatalf("expected active CTF investigation, active=%v state=%v", active, st)
+	}
+	if st.Scope() != "" || mode != "yolo" {
+		t.Fatalf("expected empty network scope and yolo approval, got scope=%q mode=%q", st.Scope(), mode)
+	}
+	if !strings.Contains(st.Task(), "ConfuserEx") {
+		t.Fatalf("expected .NET/ConfuserEx playbook in task, got %q", st.Task())
+	}
+	_ = app.CancelActive()
+}
+
+// TestSingleShotCTFPromptRoutesToCTFWorkflow pins -prompt mode routing: a
+// natural-language CTF request has no network target, so it must reach the CTF
+// workflow instead of the chat fallback that a missing scope triggers.
+func TestSingleShotCTFPromptRoutesToCTFWorkflow(t *testing.T) {
+	srv := newSingleShotStreamServer(t, "working")
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	p := cfg.Providers["local"]
+	p.BaseURL = srv.URL + "/v1"
+	cfg.Providers["local"] = p
+	cfg.ActiveProvider = "local"
+	cfg.MaxSteps = 2
+
+	tmp := t.TempDir()
+	challenge := filepath.Join(tmp, "challenge")
+	if err := os.MkdirAll(challenge, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(challenge, "f4p.bin"), []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	app := NewApp(cfg, filepath.Join(tmp, "config.json"), filepath.Join(tmp, "runs"), NewUI(&out))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	code := app.RunSingleShot(ctx, "solve this ctf challenge in "+tmp+" and give me the flag", "")
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d; output:\n%s", code, out.String())
+	}
+	app.mu.Lock()
+	st := app.state
+	active := app.activeCTF
+	app.mu.Unlock()
+	if !active || st == nil {
+		t.Fatalf("expected CTF workflow from single-shot prompt, active=%v state=%v", active, st)
+	}
+	if st.Scope() != "" || len(st.Assets()) != 0 {
+		t.Fatalf("expected empty network scope for local CTF, got scope=%q assets=%v", st.Scope(), st.Assets())
+	}
+	if !strings.Contains(st.Task(), "f4p.bin") {
+		t.Fatalf("expected challenge file listing in CTF task, got %q", st.Task())
+	}
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

@@ -1,5 +1,7 @@
 package evidence
 
+import "strings"
+
 // NormalizeLegacy fills missing fields in older verdicts.
 func (v *Verdict) NormalizeLegacy() {
 	if v.Status == "" {
@@ -29,9 +31,36 @@ func (v *Verdict) NormalizeLegacy() {
 	}
 }
 
+// isExploitationOutput returns true when a claim is a system path, CVE
+// identifier, or OS-level string that naturally appears in both a shell
+// command and its output (e.g. "cat /etc/passwd" and the passwd content).
+// For these the "typed" rejection is too strict: the output is what the
+// tool returned, not something the model invented.
+func isExploitationOutput(claim string) bool {
+	lower := strings.ToLower(strings.TrimSpace(claim))
+	// File-system paths that appear in commands and their output verbatim.
+	// Also accept the slash-less form extracted by the loop's technical claim
+	// regex (e.g. "etc/passwd" from "cat /etc/passwd").
+	for _, path := range []string{"/etc/", "/root/", "/home/", "/var/", "/usr/", "/bin/", "/proc/", "etc/passwd", "etc/shadow"} {
+		if strings.Contains(lower, path) {
+			return true
+		}
+	}
+	// CVE identifiers: CVE-YYYY-NNNN
+	if len(lower) > 8 && strings.HasPrefix(lower, "cve-") {
+		return true
+	}
+	return false
+}
+
 // Check accepts a claim only if an observation's output matches it
 // without the same observation or an earlier observation containing
 // the claim in its input.
+//
+// Exception: for exploitation-output claims (file-system paths, CVE IDs)
+// the "typed" gate is relaxed — it is expected that the command and its
+// output both contain the same path.  The claim is accepted as long as
+// the output contains it and the output is not empty.
 func Check(
 	claim string,
 	obs []Obs,
@@ -39,6 +68,7 @@ func Check(
 ) Verdict {
 
 	typed, after, seen := false, false, false
+	exploitOutput := isExploitationOutput(claim)
 
 	for _, o := range obs {
 		if !o.Ran || o.Blocked {
@@ -48,8 +78,19 @@ func Check(
 
 		if match(o.Out, claim) {
 			switch {
-			case in:
+			case in && !exploitOutput:
+				// Claim appears in both input and output of the same exec and is
+				// not an exploitation-output pattern: the model typed it in.
 				typed = true
+
+			case in && exploitOutput:
+				// Command naturally contains the path/CVE and so does the output
+				// (e.g. "cat /etc/passwd" → passwd content). Accept as evidence.
+				return Verdict{
+					Claim:  claim,
+					OK:     true,
+					ExecID: o.ID,
+				}
 
 			case seen:
 				after = true

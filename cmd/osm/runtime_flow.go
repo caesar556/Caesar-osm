@@ -1,6 +1,7 @@
 package main
 
 import (
+	"caesar-osm/modules/intent"
 	"cmp"
 	"context"
 	"fmt"
@@ -294,11 +295,24 @@ func (a *App) StartInvestigationWithIntent(ctx context.Context, prompt, explicit
 }
 
 // RunSingleShot runs one investigation or conversational prompt synchronously (used for -prompt CLI mode).
+// Routing mirrors the interactive router: local CTF/challenge requests reach the
+// file-mode CTF workflow, investigation prompts need a resolvable scope, and
+// conversational prompts are answered in chat.
 func (a *App) RunSingleShot(ctx context.Context, prompt, explicitScope string) int {
+	cls := a.classifyInput(prompt)
+
 	a.mu.Lock()
 	hasSession := a.state != nil
 	hasPendingScope := a.pendingScope != ""
 	a.mu.Unlock()
+
+	// CTF/challenge requests carry their own local file scope, never a network
+	// target, so they must reach the autonomous CTF workflow instead of the
+	// chat fallback that a missing scope would otherwise trigger.
+	if cls.Kind == intent.KindCTF && explicitScope == "" && !hasSession && !hasPendingScope {
+		a.handleCTF(ctx, prompt)
+		return a.awaitSingleShot(ctx)
+	}
 
 	if explicitScope == "" && !hasSession && !hasPendingScope {
 		extractedScope, _ := ExtractTargetsFromPrompt(prompt)
@@ -306,12 +320,24 @@ func (a *App) RunSingleShot(ctx context.Context, prompt, explicitScope string) i
 		hasExtraDirs := len(a.extraDirs) > 0
 		a.mu.Unlock()
 		if extractedScope == "" && !hasExtraDirs {
+			if cls.Kind == intent.KindInvestigation {
+				// An investigation request without any parsable target must fail
+				// loudly in one-shot mode instead of silently answering in chat.
+				a.ui.Warn("No target or scope found in your request. Specify a domain, IP, CIDR, or URL (e.g. \"Investigate example.com\") or use -scope <target>.")
+				return 2
+			}
 			a.StartChat(ctx, prompt)
 			return 0
 		}
 	}
 
 	a.StartInvestigation(ctx, prompt, explicitScope)
+	return a.awaitSingleShot(ctx)
+}
+
+// awaitSingleShot blocks until the active run finishes and maps its outcome to
+// the CLI exit code.
+func (a *App) awaitSingleShot(ctx context.Context) int {
 	for a.running.Load() {
 		select {
 		case <-ctx.Done():

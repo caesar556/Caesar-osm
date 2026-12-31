@@ -37,6 +37,9 @@ var (
 // Drastic: a request for an address that by its name changes something, whatever the method: GET /createdb empties a
 // database. input is what Ask gets.
 func Drastic(tool, input string) bool {
+	if strings.HasPrefix(strings.TrimSpace(input), "PRIVILEGED_INSTALL ") {
+		return true
+	}
 	switch tool {
 	case "http_request", "request_as", "prove_access", "crawl":
 		return drasticRE.MatchString(input)

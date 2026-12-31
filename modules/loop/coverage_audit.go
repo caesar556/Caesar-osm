@@ -11,6 +11,25 @@ import (
 	"caesar-osm/modules/tools"
 )
 
+// resolveExecID maps a caller-supplied ID to a Blackboard exec ID.
+// The Blackboard assigns short IDs like "e1", "e2", …; the execution journal
+// uses longer job IDs like "exec-000001".  Models sometimes pass the job ID
+// instead of the Blackboard ID.  This function tries both forms so that either
+// works without requiring the caller to know which format is expected.
+func resolveExecID(id string, byID map[string]blackboard.Exec) (blackboard.Exec, bool) {
+	// Direct Blackboard ID match (most common: "e1", "e7", …).
+	if x, ok := byID[id]; ok {
+		return x, true
+	}
+	// Job/execution-ID match: scan every exec for a matching ExecutionID.
+	for _, x := range byID {
+		if x.ExecutionID != "" && x.ExecutionID == id {
+			return x, true
+		}
+	}
+	return blackboard.Exec{}, false
+}
+
 // assessCoverage records a model assessment only when it is backed by immutable Blackboard evidence.
 func (e *Engine) assessCoverage(raw string) tools.Result {
 	var in struct {
@@ -53,7 +72,18 @@ func (e *Engine) assessCoverage(raw string) tools.Result {
 			return tools.Result{Out: "unsupported coverage state", Input: raw}
 		}
 		if len(in.ExecIDs) == 0 {
-			return tools.Result{Out: "coverage assessment requires execution IDs", Input: raw}
+			// Build a hint listing the valid Blackboard IDs the model can use.
+			var validIDs []string
+			for _, x := range e.State.Execs() {
+				if x.Ran && x.ExitKnown && x.OutputCaptured {
+					validIDs = append(validIDs, x.ID)
+				}
+			}
+			hint := ""
+			if len(validIDs) > 0 {
+				hint = " — use Blackboard exec IDs (e.g. " + strings.Join(validIDs, ", ") + "), not job display IDs"
+			}
+			return tools.Result{Out: "coverage assessment requires execution IDs" + hint, Input: raw}
 		}
 		byID := map[string]blackboard.Exec{}
 		for _, x := range e.State.Execs() {
@@ -62,11 +92,25 @@ func (e *Engine) assessCoverage(raw string) tools.Result {
 		refs := make([]coverage.EvidenceRef, 0, len(in.ExecIDs))
 		var matchedExecs []blackboard.Exec
 		for _, id := range in.ExecIDs {
-			x, exists := byID[id]
+			// resolveExecID accepts both Blackboard IDs ("e7") and job
+			// execution IDs ("exec-000007") so either form works.
+			x, exists := resolveExecID(id, byID)
 			if !exists || !x.Ran || !x.ExitKnown || !x.OutputCaptured || strings.TrimSpace(x.Input) == "" || strings.TrimSpace(x.Args) == "" || x.Scope != e.State.Scope() || !cellMatches(cell, x.Input) {
-				return tools.Result{Out: "execution evidence is missing, incomplete, out of scope, or unrelated to the coverage cell: " + id, Input: raw}
+				// Build a helpful list of valid IDs on lookup failure.
+				var validIDs []string
+				for _, vx := range e.State.Execs() {
+					if vx.Ran && vx.ExitKnown && vx.OutputCaptured {
+						validIDs = append(validIDs, vx.ID)
+					}
+				}
+				hint := ""
+				if len(validIDs) > 0 {
+					hint = " — valid Blackboard IDs: " + strings.Join(validIDs, ", ")
+				}
+				return tools.Result{Out: "execution evidence is missing, incomplete, out of scope, or unrelated to the coverage cell: " + id + hint, Input: raw}
 			}
-			refs = append(refs, coverage.EvidenceRef{ExecID: id})
+			// Always store the canonical Blackboard ID, not the display form.
+			refs = append(refs, coverage.EvidenceRef{ExecID: x.ID})
 			matchedExecs = append(matchedExecs, x)
 		}
 		if in.Status == coverage.StatusCompleted {

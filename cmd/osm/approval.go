@@ -30,7 +30,7 @@ type ApprovalRequest struct {
 func (a *App) makeAskFunc() func(ctx context.Context, tool, input string) bool {
 	return func(ctx context.Context, tool, input string) bool {
 		mode := strings.ToLower(cmp.Or(a.cfg.ApprovalMode, "auto_safe"))
-		drastic := tools.Drastic(tool, input) || tools.Guesses(tool, input)
+		drastic := tools.Drastic(tool, input) || tools.Guesses(tool, input) || strings.HasPrefix(input, "PRIVILEGED_INSTALL ")
 
 		if !drastic {
 			if mode == "yolo" {
@@ -84,6 +84,14 @@ func (a *App) isReadOnlyCall(tool, input string) bool {
 		"crawl", "os_env", "os_proc":
 		return true
 	}
+	if tool == "tool_ensure" || tool == "failure_recover" {
+		var m map[string]any
+		if json.Unmarshal([]byte(input), &m) == nil {
+			act, _ := m["action"].(string)
+			return act == "inspect" || act == "list" || act == "classify" || act == "research_technique"
+		}
+		return true
+	}
 	return false
 }
 
@@ -108,6 +116,9 @@ func buildApprovalRequest(mode, tool, rawInput string, drastic bool) ApprovalReq
 }
 
 func summarizeToolInput(tool, raw string) (action, detail string) {
+	if strings.HasPrefix(strings.TrimSpace(raw), "PRIVILEGED_INSTALL ") {
+		return truncateRunes(strings.TrimSpace(raw), 180), "system-level tool installation; explicit approval required"
+	}
 	raw = strings.TrimSpace(raw)
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {

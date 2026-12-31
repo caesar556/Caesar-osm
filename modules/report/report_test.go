@@ -136,3 +136,33 @@ func TestFromClaimsRejectsUnverifiedAndBuildsReport(t *testing.T) {
 		t.Fatalf("expected SARIF 2.1.0, got %v", parsed["version"])
 	}
 }
+
+func TestFromRCEAndOpenPortFindings(t *testing.T) {
+	st := blackboard.New("", "audit", "10.0.0.1", []string{"10.0.0.1"})
+	e1 := st.AddExecForTarget("shell", "10.0.0.1", "nmap -p 21,22 10.0.0.1", "port 21 open vsftpd 2.3.4 backdoor\nport 22 open OpenSSH", true, "10.0.0.1")
+	e2 := st.AddExecForTarget("shell", "10.0.0.1", "curl http://10.0.0.1/source", "open source project", true, "10.0.0.1")
+	st.Find(evidence.Verdict{Claim: "vsftpd 2.3.4 backdoor", OK: true, ExecID: e1.ID})
+	st.Find(evidence.Verdict{Claim: "port 21 open", OK: true, ExecID: e1.ID})
+	st.Find(evidence.Verdict{Claim: "port 22 open", OK: true, ExecID: e1.ID})
+	st.Find(evidence.Verdict{Claim: "open source project", OK: true, ExecID: e2.ID})
+
+	fs := From(st)
+	if len(fs) != 3 {
+		t.Fatalf("want 3 findings (rce + 2 ports), got %d: %+v", len(fs), fs)
+	}
+	ports := map[string]bool{}
+	for _, f := range fs {
+		if len(f.URLs) != 1 || f.URLs[0] == "" {
+			t.Errorf("finding %+v has empty/invalid URLs", f)
+		}
+		if f.Kind == "open-port" {
+			ports[f.Where] = true
+		}
+		if f.Kind == "rce" && !strings.Contains(f.Title, "vsftpd 2.3.4 backdoor") {
+			t.Errorf("unexpected RCE title: %q", f.Title)
+		}
+	}
+	if !ports["port 21"] || !ports["port 22"] {
+		t.Fatalf("distinct ports were collapsed: %v", ports)
+	}
+}

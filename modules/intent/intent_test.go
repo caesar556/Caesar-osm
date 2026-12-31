@@ -25,6 +25,7 @@ func TestClassifyCoreIntents(t *testing.T) {
 		{"search on web about Next.js 15 cve", Context{}, KindQuestion},
 		{"Can you search for CVEs affecting PHP 5?", Context{}, KindQuestion},
 		{"Investigate example.com", Context{}, KindInvestigation},
+		{"Start investigating example.com", Context{}, KindInvestigation},
 		{"https://app.example.com/api", Context{}, KindInvestigation},
 		{"scan 10.0.0.5 for open ports", Context{}, KindInvestigation},
 		{"Stop", Context{ActiveSession: true, Running: true}, KindStop},
@@ -47,6 +48,28 @@ func TestClassifyCoreIntents(t *testing.T) {
 		got := Classify(tc.input, tc.ctx)
 		if got.Kind != tc.want {
 			t.Errorf("Classify(%q, %+v).Kind = %q (reason=%q), want %q", tc.input, tc.ctx, got.Kind, got.Reason, tc.want)
+		}
+	}
+}
+
+func TestClassifyLocalCTFRequests(t *testing.T) {
+	cases := []string{
+		"I want solve this ctf TeaserButton.exe in path /home/bilal/Desktop/malware/not-done and give me the flag",
+		"I want solve this ctf r0t4t0r.exe in /home/bilal/Desktop/malware/mission/r0t4t0r and give the flag",
+		"solve this CTF challenge in this folder and give me the flag",
+		"crack the flag from TeaserButton.exe",
+	}
+	for _, input := range cases {
+		got := Classify(input, Context{})
+		if got.Kind != KindCTF {
+			t.Errorf("Classify(%q).Kind = %q (reason=%q), want %q", input, got.Kind, got.Reason, KindCTF)
+		}
+	}
+	// Informational questions about CTF concepts stay conversational.
+	for _, input := range []string{"what is a CTF flag?", "explain CTF reversing", "how do I solve CTF challenges?"} {
+		got := Classify(input, Context{})
+		if got.Kind != KindQuestion {
+			t.Errorf("Classify(%q).Kind = %q, want %q", input, got.Kind, KindQuestion)
 		}
 	}
 }

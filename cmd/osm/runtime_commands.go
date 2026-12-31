@@ -183,6 +183,7 @@ func (a *App) showFindings() {
 func (a *App) generateReport(file string) {
 	a.mu.Lock()
 	st := a.state
+	sessionDir := a.sessionDir
 	a.mu.Unlock()
 	if st == nil {
 		a.ui.Info("No active session to report.")
@@ -193,7 +194,16 @@ func (a *App) generateReport(file string) {
 		a.ui.Warn("No verified findings in Blackboard yet. Evidence Gate must accept at least one finding before generating a vulnerability report.")
 		return
 	}
-	file = cmp.Or(strings.TrimSpace(file), "report-"+time.Now().Format("20060102-150405")+".md")
+	// If no explicit output file was given, write into the session directory
+	// alongside state.json so the report is always co-located with its evidence.
+	if strings.TrimSpace(file) == "" {
+		ts := time.Now().Format("20060102-150405")
+		if sessionDir != "" {
+			file = sessionDir + "/report-" + ts + ".md"
+		} else {
+			file = "report-" + ts + ".md"
+		}
+	}
 	b, err := report.Write(file, fs, appVersion)
 	if err != nil {
 		a.ui.Err("Report generation failed: " + err.Error())

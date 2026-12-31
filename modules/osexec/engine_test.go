@@ -222,11 +222,20 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 		t.Fatalf("expected 1 running process, got %+v", list)
 	}
 
-	// Wait briefly for stdout to flush
-	time.Sleep(150 * time.Millisecond)
-	out := eng.ManageProc(context.Background(), ProcRequest{Action: "output", ProcID: bg.ProcID})
-	if !strings.Contains(out.Stdout, "started") {
-		t.Fatalf("expected 'started' in proc stdout, got %+v", out)
+	// The sandboxed process may take arbitrarily long to start under heavy
+	// parallel test load, so poll the stdout log with a bounded deadline
+	// instead of relying on a fixed sleep.
+	deadline := time.Now().Add(10 * time.Second)
+	var out ProcResult
+	for {
+		out = eng.ManageProc(context.Background(), ProcRequest{Action: "output", ProcID: bg.ProcID})
+		if strings.Contains(out.Stdout, "started") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 'started' in proc stdout, got %+v", out)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	killed := eng.ManageProc(context.Background(), ProcRequest{Action: "kill", ProcID: bg.ProcID})

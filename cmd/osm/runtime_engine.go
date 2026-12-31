@@ -182,6 +182,10 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	if _, err := t.EnableOSEngine(); err != nil {
 		a.ui.Warn("OS execution tools are unavailable: " + err.Error())
 	}
+	// Dynamic, task-driven tool management and bounded web recovery. Registered
+	// on the existing ToolRegistry; the agent chooses tools per task rather than
+	// loading a fixed bundle every session.
+	t.EnableAutonomousTooling()
 
 	tier := exploitation.TierAutoSafe
 	switch strings.ToLower(a.cfg.ApprovalMode) {

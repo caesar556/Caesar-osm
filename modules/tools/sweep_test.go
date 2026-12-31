@@ -124,12 +124,14 @@ func TestSweep(t *testing.T) {
 }
 
 func TestGrepIsFastInTheJail(t *testing.T) {
-	// This is an end-to-end wall-clock budget; parallel suite load made the
-	// unchanged 8-second contract fail under -race due to unrelated contention.
+	// This is an end-to-end wall-clock budget: a healthy isolated run takes
+	// ~3s, almost all of it sandbox startup and writing the fixture, so the
+	// budget must leave generous headroom for parallel suite load and -race
+	// while still catching a gross jail/grep regression (minutes).
 	tl := newTools(t, false)
 	start := time.Now()
 	r := call(tl, "run_shell", map[string]string{"command": `head -c 1500000 /dev/zero | tr '\0' 'a' > big; echo é-word >> big; grep -oE '.{0,200}word.{0,200}' big; echo "$LC_ALL."`})
-	if !strings.HasSuffix(strings.TrimSpace(r.Out), "é-word\n.") || time.Since(start) > 8*time.Second {
+	if !strings.HasSuffix(strings.TrimSpace(r.Out), "é-word\n.") || time.Since(start) > 20*time.Second {
 		t.Fatalf("%v: %q", time.Since(start), r.Out)
 	}
 }

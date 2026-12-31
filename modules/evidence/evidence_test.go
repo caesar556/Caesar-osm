@@ -141,6 +141,23 @@ func TestCheckTypedEarlierIsNotEvidence(t *testing.T) {
 	}
 }
 
+func TestCheckExploitationOutputPaths(t *testing.T) {
+	obs := []Obs{{ID: "e1", Ran: true, Input: "cat /etc/passwd", Out: "root:x:0:0:root:/root:/bin/bash\n/etc/passwd"}}
+	for _, claim := range []string{"/etc/passwd", "etc/passwd", "/etc/shadow"} {
+		o := obs
+		if claim == "/etc/shadow" {
+			o = []Obs{{ID: "e1", Ran: true, Input: "cat /etc/shadow", Out: "root:!::0:::::\n/etc/shadow"}}
+		}
+		if v := Check(claim, o, SeenIn); !v.OK || v.ExecID != "e1" {
+			t.Errorf("claim %q: want accepted with e1, got %+v", claim, v)
+		}
+	}
+	// A plain claim typed into the command is still rejected.
+	if v := Check("root:x:0:0", []Obs{{ID: "e1", Ran: true, Input: "echo root:x:0:0", Out: "root:x:0:0"}}, SeenIn); v.OK {
+		t.Errorf("typed non-path claim must remain rejected: %+v", v)
+	}
+}
+
 func TestCheckRejectsOutputFromExecutionThatDidNotRun(t *testing.T) {
 	obs := []Obs{{ID: "e1", Input: "curl https://t.test", Out: "confirmed", Ran: false}}
 	if v := Check("confirmed", obs, strings.Contains); v.OK {

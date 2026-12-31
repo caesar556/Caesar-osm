@@ -14,7 +14,9 @@ import (
 	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/execution"
 	"caesar-osm/modules/osexec"
+	"caesar-osm/modules/recovery"
 	"caesar-osm/modules/scope"
+	"caesar-osm/modules/toolmanager"
 )
 
 // Schemas: CTF_TOOLS from ../osm/agent_tools.py, byte for byte (json.dumps), minus search_kb (no RAG for now).
@@ -89,6 +91,9 @@ type Tools struct {
 
 	regMu    sync.RWMutex
 	reg      *ToolRegistry
+	autoOnce sync.Once
+	toolMgr  *toolmanager.Manager
+	recoveryEng *recovery.Engine
 	osExecMu sync.Mutex
 	osExec   *osexec.Engine
 	execMu   sync.Mutex

@@ -316,7 +316,8 @@ CTF strategy (challenge files in %s):
 4. Do not cat large files or dump wordlists/binary data into context; use head, grep, or process them on disk with a script.
 5. Attempt a ZipCrypto known-plaintext attack (bkcrack) ONLY with >=12 contiguous known plaintext bytes whose CRC-32 matches an entry's CRC-32; verify the CRC first before running a long attack.
 6. For commands that may exceed the 5-minute foreground timeout, use os_exec with background=true and monitor via os_proc (shell & jobs die with the sandbox).
-7. Report the exact flag once decoded.`, dir, dir, dir)
+7. For Windows .NET / Mono / ConfuserEx binaries: do NOT try to install de4dot/ILSpy/wine/mono over the network (offline CTFs have no package access). Use locally installed dotnet with System.Reflection.Metadata or cached Mono.Cecil to read the #US (user strings) and #Strings heaps, then decode the IL of the flag/message-box method. ConfuserEx uses opaque switch state machines (v = (v * mul) ^ xor; switch (v modulo N)) to reorder string fragments: simulate the uint32 state machine from the initial constants to get the exact fragment order before concatenating. Embedded .resources with PADPADP are often empty decoys; the real flag may be the concatenated hex/user strings themselves.
+8. Report the exact flag once decoded.`, dir, dir, dir)
 	return b.String()
 }
 

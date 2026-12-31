@@ -26,7 +26,19 @@ func outputParentFromPrompt(prompt string) string {
 // finishRunExport exports automatically when the user supplied a parent path or
 // this is a non-interactive one-shot. Interactive runs defer the path question
 // until RunInteractive has regained exclusive ownership of stdin.
+// It also auto-generates a markdown vulnerability report into the session
+// directory whenever the investigation ends with verified findings.
 func (a *App) finishRunExport() {
+	// Always try to auto-generate a report into the session directory first.
+	// This runs regardless of whether a full session export follows.
+	a.mu.Lock()
+	sessionDir := a.sessionDir
+	st := a.state
+	a.mu.Unlock()
+	if st != nil && sessionDir != "" {
+		a.generateReport(sessionDir + "/report.md")
+	}
+
 	a.mu.Lock()
 	parent := a.exportParent
 	a.exportParent = ""
