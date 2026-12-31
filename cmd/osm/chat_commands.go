@@ -35,6 +35,7 @@ func (a *App) clearConversation(clearScreen bool) {
 	a.activeGoal = ""
 	a.lastAnswer = ""
 	a.sessionAllowedTools = nil
+	a.failureMemory = nil
 	a.mu.Unlock()
 	if clearScreen {
 		a.ui.ClearScreen()

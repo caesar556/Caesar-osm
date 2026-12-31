@@ -64,6 +64,7 @@ func (a *App) ResumeSession(idOrPath string) error {
 	a.state = st
 	a.audit = al
 	a.policy = pol
+	a.failureMemory = nil
 	a.mu.Unlock()
 
 	a.ui.Success(fmt.Sprintf("Opened session %s (status: %s, scope: %s)", id, st.Status(), pol.Scope().String()))

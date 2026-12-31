@@ -75,6 +75,11 @@ type App struct {
 	activeCTF           bool
 	sessionAllowedTools map[string]bool
 
+	// failureMemory persists structured failure records keyed to the active
+	// Blackboard session across provider switches and engine rebuilds (W5 fix).
+	// A new engine inherits this instead of starting with an empty memory.
+	failureMemory *loop.FailureMemory
+
 	inboxMu sync.Mutex
 	inbox   []string
 

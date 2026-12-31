@@ -187,7 +187,7 @@ func TestConversationalChatWithoutTarget(t *testing.T) {
 func TestConversationalChatUsesPublicResearchTools(t *testing.T) {
 	var mu sync.Mutex
 	modelCalls, searchCalls := 0, 0
-	var sawToolSchema, sawToolResult, sawFullBudget bool
+	var sawToolSchema, sawToolResult, sawFullBudget, toolEnvelopeSeen bool
 	toolResultHits := 0
 	searchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -225,10 +225,19 @@ func TestConversationalChatUsesPublicResearchTools(t *testing.T) {
 		for _, message := range request.Messages {
 			if message.Role == "tool" && strings.Contains(message.Content, "nvd.nist.gov") {
 				sawToolResult = true
+				if strings.HasPrefix(message.Content, "[TOOL DATA") {
+					toolEnvelopeSeen = true
+				}
+				// The payload rides inside the untrusted-data envelope; parse the raw content.
+				raw := message.Content
+				if i := strings.Index(raw, "\n"); strings.HasPrefix(raw, "[TOOL DATA") && i >= 0 {
+					raw = raw[i+1:]
+					raw = strings.TrimSuffix(raw, "\n[END TOOL DATA]")
+				}
 				var result struct {
 					Hits []any `json:"hits"`
 				}
-				if err := json.Unmarshal([]byte(message.Content), &result); err == nil {
+				if err := json.Unmarshal([]byte(raw), &result); err == nil {
 					toolResultHits = len(result.Hits)
 				}
 			}
@@ -291,10 +300,10 @@ func TestConversationalChatUsesPublicResearchTools(t *testing.T) {
 	if modelCalls != 4 || searchCalls != 2 {
 		t.Fatalf("model calls=%d, search calls=%d; want 4 and 2", modelCalls, searchCalls)
 	}
-	if !sawToolSchema || !sawToolResult || toolResultHits != 3 || !sawFullBudget {
+	if !sawToolSchema || !sawToolResult || toolResultHits != 3 || !sawFullBudget || !toolEnvelopeSeen {
 		t.Fatalf(
-			"model did not receive bounded public research data with the full completion budget (schema=%v result=%v hits=%d budget=%v)",
-			sawToolSchema, sawToolResult, toolResultHits, sawFullBudget,
+			"model did not receive bounded public research data with the full completion budget (schema=%v result=%v hits=%d budget=%v envelope=%v)",
+			sawToolSchema, sawToolResult, toolResultHits, sawFullBudget, toolEnvelopeSeen,
 		)
 	}
 }

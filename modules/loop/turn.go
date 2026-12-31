@@ -164,6 +164,10 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		toolSchemaRetries, compactRetries := 0, 0
 		rateWaited, rateWaits, rlBackoff := time.Duration(0), 0, 3*time.Second
 		for {
+			// Untrusted-data envelope (W4): wrap tool messages in the request copy
+			// only. Stored conversation keeps raw outputs for the evidence gate
+			// and blackboard; every provider sees an explicit data boundary.
+			sendMsgs := wrapToolMessages(msgs)
 			// Tool schemas travel with every request and are billed as prompt
 			// tokens, so pacing must reserve them beside the messages and reply.
 			if w := e.paceWait(chars(msgs)/4 + schemaTokens + p.MaxTokens); w > 0 {
@@ -175,7 +179,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 				}
 			}
 			e.markRequest()
-			rep, err = e.Model.Chat(ctx, msgs, schema, p)
+			rep, err = e.Model.Chat(ctx, sendMsgs, schema, p)
 			if err == nil {
 				e.markTokens(rep.PromptTokens + rep.GenTokens)
 				// The provider took the reduced prompt: go back to the normal,
@@ -231,7 +235,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 					}
 					// A rate-limited primary should not burn the whole patience
 					// budget before the configured fallback executor is tried.
-					if fb, ok := e.fallbackExecutorReply(ctx, msgs, schema, p); ok {
+					if fb, ok := e.fallbackExecutorReply(ctx, sendMsgs, schema, p); ok {
 						rep, err = fb, nil
 						break
 					}
@@ -261,7 +265,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			// it once so a persistent primary outage (for example an exhausted
 			// provider quota) degrades the run instead of ending it.
 			if err != nil && ctx.Err() == nil {
-				if fb, ok := e.fallbackExecutorReply(ctx, msgs, schema, p); ok {
+				if fb, ok := e.fallbackExecutorReply(ctx, sendMsgs, schema, p); ok {
 					rep, err = fb, nil
 				}
 			}
@@ -310,6 +314,89 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		}
 		if final {
 			calls, m.ToolCalls = nil, nil
+		}
+		// Provider-quirk repair before execution and before the assistant turn
+		// is stored: some models concatenate parallel tool-call names as well as
+		// arguments (e.g. "http_requesthttp_request"). Split paired names and
+		// argument objects into separate calls so none are silently dropped and
+		// the provider never receives an unknown function name.
+		if e.Tools != nil && len(calls) > 0 && len(calls) == len(m.ToolCalls) {
+			validNames := toolNames(e.Tools.Schema())
+			if len(validNames) > 0 {
+				var nameCalls []tools.Call
+				var nameToolCalls []model.ToolCall
+				for i, c := range calls {
+					tc := m.ToolCalls[i]
+					names := splitConcatNames(tc.Function.Name, validNames)
+					parts := splitConcatArgs(c.Args)
+					switch {
+					case len(names) > 1 && len(parts) == len(names):
+						e.note("[agent] split %d concatenated tool calls for %q", len(names), tc.Function.Name)
+						for j, name := range names {
+							nameCalls = append(nameCalls, tools.Call{Name: name, Args: parts[j]})
+							ntc := model.ToolCall{ID: fmt.Sprintf("call_%d_%d_%d", st.Steps()+1, i, j), Type: "function"}
+							ntc.Function.Name, ntc.Function.Arguments = name, parts[j]
+							nameToolCalls = append(nameToolCalls, ntc)
+						}
+					case len(names) > 1:
+						e.note("[agent] repaired concatenated tool name %q to %q", tc.Function.Name, names[0])
+						nameCalls = append(nameCalls, c)
+						tc.Function.Name = names[0]
+						nameToolCalls = append(nameToolCalls, tc)
+					default:
+						nameCalls = append(nameCalls, c)
+						nameToolCalls = append(nameToolCalls, tc)
+					}
+				}
+				calls, m.ToolCalls = nameCalls, nameToolCalls
+			}
+		}
+		// Split concatenated JSON argument blobs into their individual calls
+		// rather than silently dropping later ones, and assign unique non-empty
+		// ids so replaying the turn never trips a provider 400.
+		if len(calls) > 0 && len(calls) == len(m.ToolCalls) {
+			var expandedCalls []tools.Call
+			var expandedToolCalls []model.ToolCall
+			for i, c := range calls {
+				parts := splitConcatArgs(c.Args)
+				switch {
+				case len(parts) > 1:
+					e.note("[agent] split %d concatenated tool arguments for %s", len(parts), c.Name)
+					for j, part := range parts {
+						cc := c
+						cc.Args = part
+						expandedCalls = append(expandedCalls, cc)
+						tc := model.ToolCall{ID: fmt.Sprintf("call_%d_%d_%d", st.Steps()+1, i, j), Type: "function"}
+						tc.Function.Name, tc.Function.Arguments = c.Name, part
+						expandedToolCalls = append(expandedToolCalls, tc)
+					}
+				case len(parts) == 1 && parts[0] != c.Args:
+					e.note("[agent] repaired malformed tool arguments for %s", c.Name)
+					c.Args = parts[0]
+					expandedCalls = append(expandedCalls, c)
+					tc := m.ToolCalls[i]
+					tc.Function.Arguments = c.Args
+					expandedToolCalls = append(expandedToolCalls, tc)
+				default:
+					expandedCalls = append(expandedCalls, c)
+					expandedToolCalls = append(expandedToolCalls, m.ToolCalls[i])
+				}
+			}
+			calls, m.ToolCalls = expandedCalls, expandedToolCalls
+		}
+		seenIDs := map[string]bool{}
+		for i := range calls {
+			if fixed := fixConcatArgs(calls[i].Args); fixed != calls[i].Args {
+				e.note("[agent] repaired malformed tool arguments for %s", calls[i].Name)
+				calls[i].Args = fixed
+			}
+			if i < len(m.ToolCalls) {
+				m.ToolCalls[i].Function.Arguments = calls[i].Args
+				if id := strings.TrimSpace(m.ToolCalls[i].ID); id == "" || seenIDs[id] {
+					m.ToolCalls[i].ID = fmt.Sprintf("call_%d_%d", st.Steps()+1, i)
+				}
+				seenIDs[m.ToolCalls[i].ID] = true
+			}
 		}
 		msgs = append(msgs, model.Msg{Role: "assistant", Content: m.Content, Reasoning: m.Reasoning, ToolCalls: m.ToolCalls})
 		msgs = pruneOldReasoning(msgs)

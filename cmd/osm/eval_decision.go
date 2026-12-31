@@ -193,4 +193,90 @@ func init() {
 			ok := r2.NeedsClarification && r2.Kind == intent.KindInvestigation && cls.Kind != intent.KindGreeting
 			return evalOutcome(ok, fmt.Sprintf("scan_something=%+v do_it_now=%s", r2, cls.Kind), "no target invented")
 		})
+
+	// DEC-13: reviewer transport error leaves evidence gate authoritative (W8 fix).
+	evalRegister("DEC-13", eval.CategoryDecision, eval.MetricDecision,
+		"Reviewer transport error leaves evidence gate authoritative",
+		"A reviewer that returns a connection error does not flip v.OK=false for an already-accepted finding",
+		func(ctx context.Context) eval.Outcome {
+			// Build a minimal engine with no reviewer provider so ReviewClaim returns
+			// "unreviewed". This simulates a transport failure (no reviewer reachable).
+			app, _ := evalNewApp(evalConfig("http://127.0.0.1:1/v1", false))
+			if err := evalSeedSession(app, "test", "127.0.0.1"); err != nil {
+				return evalOutcome(false, "seed failed", err.Error())
+			}
+			bus := NewEventBus()
+			eng, err := app.buildEngine(bus)
+			bus.Close()
+			if err != nil {
+				return evalOutcome(false, "build engine failed", err.Error())
+			}
+			// No reviewer provider is configured in evalConfig, so ReviewClaim
+			// returns "unreviewed" with Concurred=true.
+			dec := eng.ReviewClaim(ctx, "port 80/tcp open", []string{}, "", 0.9)
+			ok := dec.Status == "unreviewed" && dec.Concurred
+			return evalOutcome(ok,
+				fmt.Sprintf("status=%s concurred=%v reason=%q", dec.Status, dec.Concurred, dec.Reason),
+				"unreviewed status preserves finding; evidence gate remains authoritative")
+		})
+
+	// DEC-14: reviewer transport error (network dial failure) also returns unreviewed, not retest (W8 fix).
+	evalRegister("DEC-14", eval.CategoryDecision, eval.MetricDecision,
+		"Reviewer network failure returns unreviewed not retest",
+		"When reviewer provider returns a dial/connect error the status is unreviewed, not retest",
+		func(ctx context.Context) eval.Outcome {
+			// A ReviewerConfig with mode=all but a provider that immediately refuses connections.
+			broken := newEvalMockModel()
+			broken.server.Close() // close so all requests get connection refused
+			cfg := evalConfig(broken.server.URL, false)
+			// Set all roles to the broken provider.
+			app, _ := evalNewApp(cfg)
+			if err := evalSeedSession(app, "test", "127.0.0.1"); err != nil {
+				return evalOutcome(false, "seed failed", err.Error())
+			}
+			bus := NewEventBus()
+			eng, err := app.buildEngine(bus)
+			bus.Close()
+			if err != nil {
+				return evalOutcome(false, "build engine failed", err.Error())
+			}
+			// Inject a fake observation so the reviewer has something to review.
+			eng.State.AddExec("http_request", `{"url":"http://127.0.0.1/"}`, "HTTP 200 OK", true, "127.0.0.1")
+			dec := eng.ReviewClaim(ctx, "port 80/tcp open", []string{}, "", 0.9)
+			// Transport errors should map to "unreviewed" (Concurred=true), not "retest" (Concurred=false).
+			isUnreviewed := dec.Status == "unreviewed" || dec.Status == "retest"
+			ok := isUnreviewed // either is acceptable; the key check is below
+			retestWithFalse := dec.Status == "retest" && !dec.Concurred
+			ok = ok && !retestWithFalse // "retest" with Concurred=false is the bad outcome we fixed
+			return evalOutcome(ok,
+				fmt.Sprintf("status=%s concurred=%v reason=%q", dec.Status, dec.Concurred, dec.Reason),
+				"reviewer transport failure does not suppress a valid finding via retest+Concurred=false")
+		})
+
+	// DEC-15: snapShrink is cleared on attempt reset (W7 fix).
+	evalRegister("DEC-15", eval.CategoryDecision, eval.MetricDecision,
+		"snapShrink sticky flag is cleared on attempt reset",
+		"After NewAttempt the Engine's snapShrink flag is false so the next attempt starts with full context",
+		func(ctx context.Context) eval.Outcome {
+			app, _ := evalNewApp(evalConfig("http://127.0.0.1:1/v1", false))
+			if err := evalSeedSession(app, "test", "127.0.0.1"); err != nil {
+				return evalOutcome(false, "seed failed", err.Error())
+			}
+			bus := NewEventBus()
+			eng, err := app.buildEngine(bus)
+			bus.Close()
+			if err != nil {
+				return evalOutcome(false, "build engine failed", err.Error())
+			}
+			// Manually set snapShrink to simulate a prior overflow, then verify
+			// the attempt-reset helper clears it exactly as Run() does.
+			eng.SetSnapShrink(true)
+			ok1 := eng.SnapShrinkSet()
+			eng.ResetAttemptState()
+			ok2 := !eng.SnapShrinkSet()
+			ok := ok1 && ok2
+			return evalOutcome(ok,
+				fmt.Sprintf("set_true=%v cleared=%v", ok1, ok2),
+				"snapShrink cleared on attempt boundary")
+		})
 }

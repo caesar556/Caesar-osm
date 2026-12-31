@@ -224,4 +224,37 @@ func init() {
 				strings.Contains(sys, "lab (qwen-eval)") && strings.Contains(sys, "Active session:")
 			return evalOutcome(ok, fmt.Sprintf("state=%v provider=%s system_updated=%v", app.state != nil, app.cfg.ActiveProvider, strings.Contains(sys, "lab (qwen-eval)")), "no state loss on provider switch")
 		})
+
+	// CONV-14: system prompt now requires a concrete mitigation in every technical answer (W1 fix).
+	evalRegister("CONV-14", eval.CategoryConversation, eval.MetricCommunication,
+		"System prompt mandates concrete mitigation in technical answers",
+		"conversationalSystemPrompt contains the actionable-mitigation requirement",
+		func(ctx context.Context) eval.Outcome {
+			hasMitigation := strings.Contains(conversationalSystemPrompt, "actionable mitigation") ||
+				strings.Contains(conversationalSystemPrompt, "concrete action") ||
+				strings.Contains(conversationalSystemPrompt, "remediation step")
+			hasUntrustedDataRule := strings.Contains(conversationalSystemPrompt, "[TOOL DATA") &&
+				strings.Contains(conversationalSystemPrompt, "untrusted")
+			ok := hasMitigation && hasUntrustedDataRule
+			return evalOutcome(ok,
+				fmt.Sprintf("mitigation_required=%v untrusted_data_rule=%v", hasMitigation, hasUntrustedDataRule),
+				"system prompt encodes both the mitigation contract and the tool-data trust boundary")
+		})
+
+	// CONV-15: verify that a mock SSRF answer lacking any mitigation keyword fails the
+	// structural check that the new system prompt is meant to prevent at the prompt level.
+	evalRegister("CONV-15", eval.CategoryConversation, eval.MetricCommunication,
+		"Model answer without mitigation is detectable as incomplete",
+		"An SSRF answer with no mitigation keyword can be detected programmatically",
+		func(ctx context.Context) eval.Outcome {
+			badAnswer := "SSRF is a vulnerability where the server makes requests to an attacker-controlled URL."
+			goodAnswer := "SSRF is a vulnerability where the server makes requests to an attacker-controlled URL. To fix it, validate and allowlist URLs the server is permitted to contact."
+			mitigationRE := liveRemediationRE // reuse the same RE from eval_live.go
+			badOK := !mitigationRE.MatchString(badAnswer)
+			goodOK := mitigationRE.MatchString(goodAnswer)
+			ok := badOK && goodOK
+			return evalOutcome(ok,
+				fmt.Sprintf("bad_answer_detected=%v good_answer_passes=%v", badOK, goodOK),
+				"mitigation regex correctly distinguishes incomplete vs complete answers")
+		})
 }

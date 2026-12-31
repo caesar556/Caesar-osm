@@ -177,6 +177,53 @@ func estTokens(msgs []model.Msg) int { return charsTokens(chars(msgs)) }
 // charsTokens converts a character count to a conservative token estimate.
 func charsTokens(n int) int { return (n + 3) / 4 }
 
+// SetFailureMemory installs a session-shared failure memory on the engine and
+// wires it into a default supervisor that has none, so failure records survive
+// engine rebuilds (provider switches) within one Blackboard session (W5 fix).
+func (e *Engine) SetFailureMemory(m *FailureMemory) {
+	if e == nil || m == nil {
+		return
+	}
+	e.supMu.Lock()
+	defer e.supMu.Unlock()
+	e.failures = m
+	if ds, ok := e.Sup.(*DefaultSupervisor); ok && ds != nil && ds.Failures == nil {
+		ds.Failures = m
+	}
+}
+
+// SharedFailureMemory exposes the engine's failure-memory identity so callers
+// can verify state handoff across engine rebuilds.
+func (e *Engine) SharedFailureMemory() *FailureMemory {
+	if e == nil {
+		return nil
+	}
+	e.supMu.Lock()
+	defer e.supMu.Unlock()
+	return e.failures
+}
+
+// SetSnapShrink forces the overflow-shrink flag (tests and overflow control).
+func (e *Engine) SetSnapShrink(v bool) {
+	e.schemaMu.Lock()
+	e.snapShrink = v
+	e.schemaMu.Unlock()
+}
+
+// SnapShrinkSet reports the overflow-shrink flag.
+func (e *Engine) SnapShrinkSet() bool {
+	e.schemaMu.Lock()
+	defer e.schemaMu.Unlock()
+	return e.snapShrink
+}
+
+// ResetAttemptState clears per-attempt engine flags — currently the sticky
+// overflow-shrink marker — so a fresh attempt starts with the full context
+// window instead of a leftover smallest-snapshot budget (W7 fix).
+func (e *Engine) ResetAttemptState() {
+	e.SetSnapShrink(false)
+}
+
 func (e *Engine) sup() Supervisor {
 	e.supMu.Lock()
 	defer e.supMu.Unlock()
@@ -505,6 +552,7 @@ func (e *Engine) Run(ctx context.Context) (string, error) {
 		}
 		st.SetAttempt(st.Attempt() + 1)
 		e.sup().NewAttempt()
+		e.ResetAttemptState()
 		e.note("[agent] no accepted flag: fresh attempt %d/%d", st.Attempt(), e.Cfg.Attempts)
 	}
 }

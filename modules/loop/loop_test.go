@@ -125,10 +125,13 @@ func TestSolveIsGatedAndRecorded(t *testing.T) {
 	if k != "start,call,exec,verdict,end" {
 		t.Fatalf("audit kinds: %s", k)
 	}
-	// the tool result went back as a tool message tied to the call id
+	// the tool result went back as a tool message tied to the call id,
+	// wrapped in the untrusted-data envelope (W4)
 	msgs := r.fake.reqs[1]["messages"].([]any)
 	last := msgs[len(msgs)-1].(map[string]any)
-	if last["role"] != "tool" || last["content"] != "OSM{in_the_box}" || last["tool_call_id"] != "c1" {
+	if last["role"] != "tool" || last["tool_call_id"] != "c1" ||
+		!strings.HasPrefix(last["content"].(string), "[TOOL DATA") ||
+		UnwrapToolPayload(last["content"].(string)) != "OSM{in_the_box}" {
 		t.Fatalf("tool message %v", last)
 	}
 	if r.fake.reqs[0]["tools"] == nil {
@@ -187,7 +190,9 @@ func TestParallelBatchRunsConcurrentAndRecordsInOrder(t *testing.T) {
 	}
 	for i, want := range []string{"one", "two", "three"} {
 		m := msgs[4+i].(map[string]any)
-		if m["role"] != "tool" || m["content"] != want || m["tool_call_id"] != fmt.Sprintf("c%d", i+1) {
+		if m["role"] != "tool" || m["tool_call_id"] != fmt.Sprintf("c%d", i+1) ||
+			!strings.HasPrefix(m["content"].(string), "[TOOL DATA") ||
+			UnwrapToolPayload(m["content"].(string)) != want {
 			t.Fatalf("tool message %d: %v", i, m)
 		}
 	}
@@ -319,7 +324,12 @@ func TestTurnContinuesTheConversation(t *testing.T) {
 	var got []string
 	for _, m := range r.fake.reqs[2]["messages"].([]any) {
 		mm := m.(map[string]any)
-		got = append(got, fmt.Sprintf("%s:%v", mm["role"], mm["content"]))
+		content, _ := mm["content"].(string)
+		if mm["role"] == "tool" {
+			// tool payloads travel enveloped; show the raw payload for the check
+			content = UnwrapToolPayload(content)
+		}
+		got = append(got, fmt.Sprintf("%s:%v", mm["role"], content))
 	}
 	if strings.Join(got, "|") != "user:q1|assistant:|tool:cipher.txt|assistant:first answer|user:q2" {
 		t.Fatalf("turn 2 request: %v", got)
@@ -631,7 +641,8 @@ func TestOldToolOutputIsCleared(t *testing.T) {
 	var got []string
 	for _, m := range r.fake.reqs[0]["messages"].([]any) {
 		if m := m.(map[string]any); m["role"] == "tool" {
-			c := m["content"].(string)
+			// requests carry the untrusted-data envelope; measure the raw payload
+			c := UnwrapToolPayload(m["content"].(string))
 			got = append(got, map[bool]string{true: "cut", false: fmt.Sprint(len(c))}[strings.HasSuffix(c, cleared)])
 		}
 	}

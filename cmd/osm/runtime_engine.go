@@ -257,6 +257,14 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	a.tools = t
 	a.reconMap = reconMap
 	effort := cmp.Or(a.effortOverride, execCfg.Effort, "high")
+	// Retrieve or create a session-scoped FailureMemory so it persists across
+	// provider switches and engine rebuilds (W5 fix). The memory is keyed to
+	// the session lifecycle: cleared when a new session is created, handed off
+	// to every subsequent engine built for the same session.
+	if a.failureMemory == nil {
+		a.failureMemory = loop.NewFailureMemory()
+	}
+	failMem := a.failureMemory
 	a.mu.Unlock()
 
 	cov := coverage.NewMatrix()
@@ -267,7 +275,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	eng := &loop.Engine{
 		Model:          execCli,
 		Gateway:        gw,
-		Sup:            &loop.DefaultSupervisor{BlockRepeats: true},
+		Sup:            &loop.DefaultSupervisor{BlockRepeats: true, Failures: failMem},
 		Usage:          a.usage,
 		Tools:          t,
 		State:          st,
@@ -294,6 +302,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	}
 	eng.RestoreCoverage()
 	eng.SyncGraph()
+	eng.SetFailureMemory(failMem)
 	return eng, nil
 }
 

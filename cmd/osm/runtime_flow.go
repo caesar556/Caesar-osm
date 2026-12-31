@@ -221,6 +221,8 @@ func (a *App) StartInvestigationWithIntent(ctx context.Context, prompt, explicit
 		a.exportPending = false
 		a.pendingScope = ""
 		a.msgs = nil
+		// Clear session-scoped failure memory so a fresh session starts clean (W5 fix).
+		a.failureMemory = nil
 		a.mu.Unlock()
 		a.ui.Success(fmt.Sprintf("Initialized investigation %s (scope: %s)", id, pol.Scope().String()))
 	} else {

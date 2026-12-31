@@ -115,7 +115,6 @@ func (s *DefaultSupervisor) NewAttempt() {
 	s.hangs = map[string]int{}
 	s.effectDone = map[string]bool{}
 }
-
 // NewJob starts a fresh job (one chat message): the per-attempt state and the caps both reset.
 func (s *DefaultSupervisor) NewJob() {
 	s.NewAttempt()
