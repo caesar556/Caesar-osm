@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"os"
 	"strings"
 	"time"
@@ -159,7 +160,10 @@ func (a *App) confirmApproval(ctx context.Context, req ApprovalRequest) bool {
 
 	a.confirming.Store(true)
 	defer a.confirming.Store(false)
-
+	// Clear any spinner line before drawing the approval panel so the prompt
+	// remains readable and editable; spinner redraws stay suppressed until the
+	// confirmation finishes.
+	a.ui.StopActivity()
 	a.ui.ApprovalPanel(req)
 
 	prompt := "Allow? [y]es / [N]o: "
@@ -219,31 +223,81 @@ func (a *App) readConfirmLine(ctx context.Context, prompt string) (string, bool)
 		}
 	}
 
-	// Interactive TTY mode: RunInteractive is waiting on the active investigation,
-	// so stdin is in cooked mode and owned exclusively by confirmMu here.
-	fmt.Print(prompt)
-	ch := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		if sc.Scan() {
-			ch <- sc.Text()
-			return
-		}
-		close(ch)
-	}()
+	// Interactive TTY mode: read in cbreak mode with a synchronous poll loop.
+	// Unlike a bufio.Scanner goroutine, this never leaks a stdin reader after
+	// cancellation or timeout (which would steal keystrokes from the next
+	// prompt and make the terminal appear frozen) and always restores termios.
+	return readConfirmLineTTY(ctx, prompt)
+}
 
-	select {
-	case <-ctx.Done():
-		fmt.Println()
-		return "", false
-	case line, ok := <-ch:
-		if !ok {
+func readConfirmLineTTY(ctx context.Context, prompt string) (string, bool) {
+	fd := int(os.Stdin.Fd())
+	oldState, err := enableCbreak(fd)
+	if err != nil {
+		fmt.Print(prompt)
+		sc := bufio.NewScanner(os.Stdin)
+		if !sc.Scan() {
 			return "", false
 		}
-		return line, true
-	case <-time.After(2 * time.Minute):
-		fmt.Println()
-		a.ui.Warn("Confirmation timed out; denying action.")
-		return "", false
+		return sc.Text(), true
+	}
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
+		restoreTerminalState()
+	}()
+
+	fmt.Print(prompt)
+	deadline := time.Now().Add(2 * time.Minute)
+	var raw []byte
+	for {
+		if ctx.Err() != nil {
+			fmt.Println()
+			return "", false
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			fmt.Println()
+			fmt.Println("Confirmation timed out; denying action.")
+			return "", false
+		}
+		waitMS := int(min(200*time.Millisecond, remaining).Milliseconds())
+		if waitMS < 1 {
+			waitMS = 1
+		}
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, waitMS)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || n == 0 {
+			continue
+		}
+		if fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			fmt.Println()
+			return "", false
+		}
+		var b [1]byte
+		nr, err := unix.Read(fd, b[:])
+		if err != nil || nr == 0 {
+			fmt.Println()
+			return "", false
+		}
+		c := b[0]
+		switch {
+		case c == 3: // Ctrl+C: deny without killing the terminal
+			fmt.Println("^C")
+			return "", false
+		case c == 13 || c == 10: // Enter
+			fmt.Println()
+			return strings.TrimSpace(string(raw)), true
+		case c == 127 || c == 8: // Backspace
+			if len(raw) > 0 {
+				raw = raw[:len(raw)-1]
+				fmt.Print("\b \b")
+			}
+		case c >= 32:
+			raw = append(raw, c)
+			fmt.Print(string(c))
+		}
 	}
 }

@@ -28,7 +28,10 @@ func pickFromList(f *os.File, title string, items []PickerItem) (PickerItem, boo
 	if err != nil {
 		return PickerItem{}, false
 	}
-	defer func() { _ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState) }()
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
+		restoreTerminalState()
+	}()
 
 	var filter []rune
 	idx := 0
@@ -214,7 +217,10 @@ func readPromptValue(f *os.File, prompt, initial string, mask bool) (string, boo
 		}
 		return strings.TrimSpace(sc.Text()), true
 	}
-	defer func() { _ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState) }()
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
+		restoreTerminalState()
+	}()
 
 	buf := []rune(initial)
 	redraw := func() {

@@ -97,7 +97,7 @@ type App struct {
 
 // NewApp initializes an App from validated configuration.
 func NewApp(cfg config.Config, cfgPath, runsDir string, ui *UI) *App {
-	return &App{
+	a := &App{
 		cfg:     cfg,
 		cfgPath: cfgPath,
 		runsDir: runsDir,
@@ -106,6 +106,10 @@ func NewApp(cfg config.Config, cfgPath, runsDir string, ui *UI) *App {
 		lineCh:  make(chan string, 32),
 		readyCh: make(chan struct{}, 1),
 	}
+	if ui != nil {
+		ui.suppressActivity = a.confirming.Load
+	}
+	return a
 }
 
 // recordUsage stores a bounded, sanitized per-request token sample.

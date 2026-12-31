@@ -226,29 +226,35 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 					}
 					continue
 				}
-				if hasLimit || model.IsRateLimitText(err.Error()) {
+				transient := model.IsTransientUnavailable(err)
+				if hasLimit || model.IsRateLimitText(err.Error()) || transient {
 					// A daily quota (TPD/RPD) cannot be waited out within the patience
 					// budget — the window resets at midnight, not in minutes. Fail fast
 					// so the user sees the error immediately and can switch providers.
 					if model.IsDailyQuotaError(err) {
 						break // fall through to the terminal error path below
 					}
-					// A rate-limited primary should not burn the whole patience
-					// budget before the configured fallback executor is tried.
+					// A rate-limited or overloaded primary should not burn the whole
+					// patience budget before a distinct configured fallback is tried.
 					if fb, ok := e.fallbackExecutorReply(ctx, sendMsgs, schema, p); ok {
 						rep, err = fb, nil
 						break
 					}
-					// Keep waiting out per-minute windows inside the patience budget
-					// instead of failing the investigation once compaction is exhausted.
+					// Keep waiting out per-minute windows or transient overload
+					// spikes inside the patience budget instead of ending the
+					// investigation on a temporary provider hiccup.
 					wait := max(wait, rlBackoff)
 					if wait > time.Minute {
 						wait = time.Minute
 					}
 					rlBackoff = min(rlBackoff*2, time.Minute)
 					if budget := model.RateWaitBudget(); rateWaits < 24 && rateWaited+wait <= budget {
-						e.note("[agent] provider rate limit; waiting %s for the per-minute window, then continuing (%s/%s of the patience budget used)",
-							wait.Round(time.Second), rateWaited.Round(time.Second), budget.Round(time.Second))
+						reason := "provider rate limit; waiting for the per-minute window"
+						if transient && !hasLimit && !model.IsRateLimitText(err.Error()) {
+							reason = "provider temporarily unavailable; waiting before retrying"
+						}
+						e.note("[agent] %s %s, then continuing (%s/%s of the patience budget used)",
+							reason, wait.Round(time.Second), rateWaited.Round(time.Second), budget.Round(time.Second))
 						select {
 						case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/4+1))):
 						case <-ctx.Done():

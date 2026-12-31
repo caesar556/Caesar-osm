@@ -166,6 +166,26 @@ func IsRateLimitText(s string) bool {
 	return false
 }
 
+// IsTransientUnavailable reports whether an error describes a temporary
+// provider overload (HTTP 502/503/529, high demand, temporary unavailability)
+// that should be waited out with bounded backoff rather than ending a run.
+func IsTransientUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"http 502", "http 503", "http 529", "high demand", "spikes in demand",
+		"temporarily unavailable", "service unavailable", "overloaded",
+		"please try again later",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // RateWaitBudget bounds how long callers keep waiting out provider per-minute
 // windows within one operation before giving up. OSM_RATE_WAIT_SECONDS applies
 // to every operation (chat and investigation); OSM_CHAT_RATE_WAIT_SECONDS is

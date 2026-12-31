@@ -519,7 +519,7 @@ func (a *App) completeChat(
 		consecutiveLimits, backoff := 0, 3*time.Second
 		for err != nil && ctx.Err() == nil {
 			_, _, _, providerWait, hasLimit := model.RateLimitDetails(err)
-			if !hasLimit && !isRateLimitText(err.Error()) {
+			if !hasLimit && !isRateLimitText(err.Error()) && !model.IsTransientUnavailable(err) {
 				break
 			}
 			consecutiveLimits++
@@ -533,7 +533,7 @@ func (a *App) completeChat(
 			backoff = min(backoff*2, 60*time.Second)
 			if rateWaited+wait > rateBudget {
 				var rl *model.RateLimitError
-				if errors.As(err, &rl) {
+				if errors.As(err, &rl) || model.IsTransientUnavailable(err) {
 					return msgs, "", err
 				}
 				return msgs, "", &model.RateLimitError{RetryAfter: wait, Cause: err}

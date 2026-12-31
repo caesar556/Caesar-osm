@@ -127,6 +127,9 @@ type UI struct {
 	streamedExecs map[string]bool // execIDs that already printed live EvToolChunk lines
 	streamBuf     strings.Builder // accumulates streamed LLM tokens to avoid duplicate EvAnswer prints
 	activity      *activityState
+	// suppressActivity pauses spinner redraws while an interactive approval
+	// prompt owns the current output line.
+	suppressActivity func() bool
 }
 
 func (u *UI) isTTY() bool {
@@ -179,6 +182,9 @@ func (u *UI) startActivityLocked(text string) {
 }
 
 func (u *UI) drawActivityLocked(st *activityState) {
+	if u.suppressActivity != nil && u.suppressActivity() {
+		return
+	}
 	fmt.Fprintf(u.out, "\r\x1b[2K%s %s", spinnerFrames[st.frame%len(spinnerFrames)], st.text)
 }
 

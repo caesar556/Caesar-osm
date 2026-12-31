@@ -54,6 +54,11 @@ func (u *UI) FormatError(err error) string {
 	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout") ||
 		strings.Contains(lower, "timed out"):
 		return debugSuffix("[TIMEOUT] The model provider did not respond in time. Try again or switch providers.", raw)
+	case strings.Contains(lower, "503") || strings.Contains(lower, "502") ||
+		strings.Contains(lower, "529") || strings.Contains(lower, "high demand") ||
+		strings.Contains(lower, "spikes in demand") || strings.Contains(lower, "overloaded") ||
+		strings.Contains(lower, "temporarily unavailable") || strings.Contains(lower, "service unavailable"):
+		return debugSuffix("[PROVIDER BUSY] The model provider is temporarily overloaded. Retrying or switching providers may help.", raw)
 	case strings.Contains(lower, "empty response") || strings.Contains(lower, "empty stream") ||
 		strings.Contains(lower, "eof"):
 		return debugSuffix("[PROVIDER ERROR] The model provider returned an empty response. Try again or switch models.", raw)

@@ -177,6 +177,7 @@ func run(args []string) int {
 		for sig := range sigCh {
 			if sig == syscall.SIGINT && app.running.Load() {
 				if !lastInt.IsZero() && time.Since(lastInt) < 3*time.Second {
+					restoreTerminalState()
 					cancel()
 					os.Exit(2)
 				}
@@ -184,6 +185,7 @@ func run(args []string) int {
 				app.CancelActive()
 				continue
 			}
+			restoreTerminalState()
 			cancel()
 			os.Exit(2)
 		}

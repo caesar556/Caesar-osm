@@ -204,4 +204,64 @@ func init() {
 				(strings.Contains(out.String(), "[RATE LIMIT]") || strings.Contains(out.String(), "[INTERNAL ERROR]"))
 			return evalOutcome(ok, fmt.Sprintf("calls=%d duration=%s reported=%v", m.calls(), took.Round(time.Millisecond), strings.Contains(out.String(), "[RATE LIMIT]")), "bounded wait budget")
 		})
+
+	evalRegister("TOOL-13", eval.CategoryTools, eval.MetricTools,
+		"Transient 503 high-demand recovery in chat", "HTTP 503 high demand is waited out with bounded backoff and answered",
+		func(ctx context.Context) eval.Outcome {
+			defer evalSetEnv("OSM_CHAT_RATE_WAIT_SECONDS", "10")()
+			m := newEvalMockModel(
+				evalHTTPError(http.StatusServiceUnavailable, "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."),
+				evalJSON("SSRF is a server-side request forgery flaw; allowlist outbound destinations.", nil, ""),
+			)
+			defer m.close()
+			app, out := evalNewApp(evalConfig(m.server.URL, false))
+			app.StartChat(ctx, "What is SSRF?")
+			ok := m.calls() == 2 && strings.Contains(out.String(), "allowlist outbound") &&
+				!strings.Contains(out.String(), "[INTERNAL ERROR]")
+			return evalWithMetrics(evalOutcome(ok, fmt.Sprintf("calls=%d reply=%q", m.calls(), strings.TrimSpace(out.String())),
+				"transient provider overload recovered"), app, m, 0, 1)
+		})
+
+	evalRegister("TOOL-14", eval.CategoryTools, eval.MetricCommunication,
+		"Persistent 503 high demand reported accurately", "Repeated 503 high demand ends as PROVIDER BUSY, not INTERNAL ERROR",
+		func(ctx context.Context) eval.Outcome {
+			defer evalSetEnv("OSM_CHAT_RATE_WAIT_SECONDS", "3")()
+			resp := evalHTTPError(http.StatusServiceUnavailable, "This model is currently experiencing high demand. Please try again later.")
+			m := newEvalMockModel(resp, resp, resp, resp)
+			defer m.close()
+			app, out := evalNewApp(evalConfig(m.server.URL, false))
+			start := time.Now()
+			app.StartChat(ctx, "hi")
+			took := time.Since(start)
+			text := out.String()
+			ok := m.calls() <= 4 && took < 12*time.Second &&
+				strings.Contains(text, "[PROVIDER BUSY]") && !strings.Contains(text, "[INTERNAL ERROR]")
+			return evalOutcome(ok, fmt.Sprintf("calls=%d duration=%s out=%q", m.calls(), took.Round(time.Millisecond), strings.TrimSpace(text)),
+				"overload reported honestly with bounded retries")
+		})
+
+	evalRegister("TOOL-15", eval.CategoryTools, eval.MetricTools,
+		"Transient 503 high-demand recovery in investigation", "Investigation loop waits out 503 spike and completes without status=error",
+		func(ctx context.Context) eval.Outcome {
+			defer evalSetEnv("OSM_RATE_WAIT_SECONDS", "10")()
+			m := newEvalMockModel(
+				evalHTTPError(http.StatusServiceUnavailable, "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."),
+				evalJSON("Recon complete: Lab Portal exposed on 127.0.0.1.", nil, ""),
+			)
+			defer m.close()
+			cfg := evalConfig(m.server.URL, true)
+			cfg.ApprovalMode = "yolo"
+			app, out := evalNewApp(cfg)
+			app.setScope("127.0.0.1")
+			done := evalRunInvestigation(ctx, app, "Investigate 127.0.0.1", 20*time.Second)
+			st := app.state
+			if st == nil {
+				return evalOutcome(false, "no session", out.String())
+			}
+			ok := done && st.Status() != "error" && m.calls() >= 2 &&
+				strings.Contains(app.lastAnswer, "Lab Portal")
+			return evalWithMetrics(evalOutcome(ok,
+				fmt.Sprintf("status=%s calls=%d answer=%q", st.Status(), m.calls(), app.lastAnswer),
+				"bounded wait preserved investigation state"), app, m, len(st.Obs()), 1)
+		})
 }

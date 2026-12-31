@@ -8,12 +8,31 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
-var ansiStripRE = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+var (
+	ansiStripRE  = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	termiosMu    sync.Mutex
+	savedTermios *unix.Termios
+	savedTermFD  int = -1
+)
+
+// restoreTerminalState puts stdin back into its original cooked mode. Called by
+// interactive readers on exit and by the signal handler before any hard exit,
+// so Ctrl+C never leaves the terminal in cbreak/no-echo/no-ISIG mode.
+func restoreTerminalState() {
+	termiosMu.Lock()
+	st, fd := savedTermios, savedTermFD
+	savedTermios, savedTermFD = nil, -1
+	termiosMu.Unlock()
+	if st != nil && fd >= 0 {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, st)
+	}
+}
 
 func visibleWidth(s string) int {
 	return utf8.RuneCountInString(ansiStripRE.ReplaceAllString(s, ""))
@@ -34,6 +53,10 @@ func enableCbreak(fd int) (*unix.Termios, error) {
 	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &newState); err != nil {
 		return nil, err
 	}
+	termiosMu.Lock()
+	cp := *oldState
+	savedTermios, savedTermFD = &cp, fd
+	termiosMu.Unlock()
 	return oldState, nil
 }
 
@@ -49,7 +72,10 @@ func readInteractiveLine(f *os.File, prompt string, history []string, isRunning 
 		}
 		return sc.Text(), true
 	}
-	defer func() { _ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState) }()
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
+		restoreTerminalState()
+	}()
 
 	var buf []rune
 	cursor := 0
