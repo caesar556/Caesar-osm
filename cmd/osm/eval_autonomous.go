@@ -118,7 +118,7 @@ func init() {
 			}
 			dir := app.sessionDir
 			ok := cancelled && idle && st.Status() == "killed" && dir != "" &&
-				evalFileExists(dir + "/state.json")
+				evalFileExists(dir+"/state.json")
 			return evalOutcome(ok,
 				fmt.Sprintf("cancelled=%v idle=%v status=%s persisted=%v", cancelled, idle, st.Status(), evalFileExists(dir+"/state.json")),
 				"state.json retained for resume")

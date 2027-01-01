@@ -220,25 +220,25 @@ type PotentialFinding struct {
 type UnresolvedReason string
 
 const (
-	ReasonToolFailed     UnresolvedReason = "tool_failed"
-	ReasonBlocker        UnresolvedReason = "blocker"
-	ReasonUntestable     UnresolvedReason = "untestable"
-	ReasonInconclusive   UnresolvedReason = "inconclusive"
-	ReasonHumanRequired  UnresolvedReason = "human_required"
+	ReasonToolFailed    UnresolvedReason = "tool_failed"
+	ReasonBlocker       UnresolvedReason = "blocker"
+	ReasonUntestable    UnresolvedReason = "untestable"
+	ReasonInconclusive  UnresolvedReason = "inconclusive"
+	ReasonHumanRequired UnresolvedReason = "human_required"
 )
 
 // UnresolvedLead records an investigation that could not be concluded.
 type UnresolvedLead struct {
-	ID                     string           `json:"id"`
-	AffectedTarget         string           `json:"affected_target"`
-	Reason                 UnresolvedReason `json:"reason"`
-	WhatCouldNotBeDetermined string         `json:"what_could_not_be_determined"`
-	AttemptedActions       []string         `json:"attempted_actions"`
-	ToolErrors             []string         `json:"tool_errors,omitempty"`
-	RecommendedUserAction  string           `json:"recommended_user_action"`
-	Resolved               bool             `json:"resolved"`
-	CreatedAt              time.Time        `json:"created_at"`
-	UpdatedAt              time.Time        `json:"updated_at"`
+	ID                       string           `json:"id"`
+	AffectedTarget           string           `json:"affected_target"`
+	Reason                   UnresolvedReason `json:"reason"`
+	WhatCouldNotBeDetermined string           `json:"what_could_not_be_determined"`
+	AttemptedActions         []string         `json:"attempted_actions"`
+	ToolErrors               []string         `json:"tool_errors,omitempty"`
+	RecommendedUserAction    string           `json:"recommended_user_action"`
+	Resolved                 bool             `json:"resolved"`
+	CreatedAt                time.Time        `json:"created_at"`
+	UpdatedAt                time.Time        `json:"updated_at"`
 }
 
 // Hypothesis tracks an investigation hypothesis and its supporting/rejecting evidence.

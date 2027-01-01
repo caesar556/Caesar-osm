@@ -14,7 +14,9 @@ import (
 )
 
 // Live, provider-backed capability validation. Run with:
-//   OSM_LIVE_E2E=1 PATH=/usr/local/libexec/osm-bwrap:$PATH go test ./cmd/osm -run TestLiveCapabilities -count=1 -v -timeout 10m
+//
+//	OSM_LIVE_E2E=1 PATH=/usr/local/libexec/osm-bwrap:$PATH go test ./cmd/osm -run TestLiveCapabilities -count=1 -v -timeout 10m
+//
 // Exercises the real configured LLM, bubblewrap/network jail, real tool manager
 // installs, real web research, real skill selection and failure recovery.
 func TestLiveCapabilities(t *testing.T) {

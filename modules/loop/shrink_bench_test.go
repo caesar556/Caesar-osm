@@ -33,7 +33,7 @@ func BenchmarkShrinkPromptLargeHistory(b *testing.B) {
 	st := blackboard.New(filepath.Join(b.TempDir(), "state.json"), "Investigate example.com", "example.com", []string{"example.com"})
 	eng := &Engine{
 		Tools: &tools.Tools{}, State: st,
-		Cfg:   Config{Ctx: 32768, Reply: 2048},
+		Cfg: Config{Ctx: 32768, Reply: 2048},
 	}
 	msgs := benchHistory(40, 180)
 	b.ReportAllocs()

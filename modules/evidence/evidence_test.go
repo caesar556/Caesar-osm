@@ -42,6 +42,34 @@ func TestCheckModelTypedRejected(t *testing.T) {
 	}
 }
 
+// Regression for TeaserButton.exe: a script hardcodes the guessed flag literal
+// in its source (Args) and prints it, with a short display Input.
+func TestCheckScriptHardcodedFlagRejected(t *testing.T) {
+	claim := "flag{6879017f0bdf33b5d1aeeb2708d7783f}"
+	args := `{"name":"check_hash.py","language":"python","content":"hash_str = \"6879017f0bdf33b5d1aeeb2708d7783f\"\nprint(\"Flag format guess: flag{\" + hash_str + \"}\")"}`
+	out := "Concatenated hash string: 6879017f0bdf33b5d1aeeb2708d7783f\nFlag format guess: " + claim + "\n"
+	obs := []Obs{{Ran: true, ID: "e8", Tool: "os_script", Input: "python script check_hash.py", Args: args, Out: out}}
+	v := verdict(t, VerifyFlags(claim, "", obs, true), claim)
+	if v.OK {
+		t.Fatalf("self-authored script flag must be rejected, got %+v", v)
+	}
+	if VerifiedFlagProvenance(claim, obs[0].Input, obs[0].Args, obs[0].Out) {
+		t.Fatal("VerifiedFlagProvenance must reject a self-authored flag")
+	}
+}
+
+func TestCheckDerivedScriptFlagAccepted(t *testing.T) {
+	args := `{"name":"decode.py","language":"python","content":"import zlib,base64\nprint(base64.b64decode(zlib.decompress(data)).decode())"}`
+	obs := []Obs{{Ran: true, ID: "e3", Tool: "os_script", Input: "python script decode.py", Args: args, Out: "OSM{d3r1v3d_fr0m_b1n4ry}\n"}}
+	v := verdict(t, VerifyFlags("OSM{d3r1v3d_fr0m_b1n4ry}", "", obs, true), "OSM{d3r1v3d_fr0m_b1n4ry}")
+	if !v.OK {
+		t.Fatalf("derived script output must be accepted, got %+v", v)
+	}
+	if !VerifiedFlagProvenance("OSM{d3r1v3d_fr0m_b1n4ry}", obs[0].Input, obs[0].Args, obs[0].Out) {
+		t.Fatal("VerifiedFlagProvenance must accept a derived flag")
+	}
+}
+
 func TestCheckDecodedInsideCounts(t *testing.T) {
 	// morse/t9 print the decoded text without the wrapper
 	for _, out := range []string{"HIDDEN_SIGNAL_42", "HIDDEN SIGNAL 42"} {

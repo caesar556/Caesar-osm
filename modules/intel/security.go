@@ -15,12 +15,12 @@ var (
 	controlCharRE   = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
 
 	// Secret patterns redacted before writing reports, memory, or tool outputs.
-	bearerRE    = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[a-zA-Z0-9._~+/=-]{8,}`)
-	authHdrRE   = regexp.MustCompile(`(?i)((?:authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*)([^\r\n]+)`)
-	kvSecretRE  = regexp.MustCompile(`(?i)((?:api[_-]?key|apikey|secret|password|passwd|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\s*[=:]\s*["']?)([^\s"'&;,\r\n]{4,})`)
-	awsKeyRE    = regexp.MustCompile(`\b(AKIA[0-9A-Z]{16})\b`)
-	jwtRE       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	pemBlockRE  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	bearerRE   = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[a-zA-Z0-9._~+/=-]{8,}`)
+	authHdrRE  = regexp.MustCompile(`(?i)((?:authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*)([^\r\n]+)`)
+	kvSecretRE = regexp.MustCompile(`(?i)((?:api[_-]?key|apikey|secret|password|passwd|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\s*[=:]\s*["']?)([^\s"'&;,\r\n]{4,})`)
+	awsKeyRE   = regexp.MustCompile(`\b(AKIA[0-9A-Z]{16})\b`)
+	jwtRE      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	pemBlockRE = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
 // SanitizePathSegment turns an untrusted domain, target, or ID into a safe single path segment.

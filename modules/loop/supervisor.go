@@ -120,6 +120,7 @@ func (s *DefaultSupervisor) NewAttempt() {
 	s.effectDone = map[string]bool{}
 	s.installStreak, s.failStreak, s.goalNoted = 0, 0, false
 }
+
 // NewJob starts a fresh job (one chat message): the per-attempt state and the caps both reset.
 func (s *DefaultSupervisor) NewJob() {
 	s.NewAttempt()
@@ -176,6 +177,27 @@ var (
 	supEchoEnd    = regexp.MustCompile(`\s*;\s*echo\s*$`)
 	supSends      = regexp.MustCompile(`\s(-[sSikLvfgGIlqO]*[dFHbuAeT]|--(data|form|json|header|cookie|user|referer|post|body|upload)\S*)`)
 )
+
+// supSelfAuthoredFlag reports whether a flag candidate in tool output was
+// authored by the model's own call (hardcoded in a script/command or explicitly
+// labeled as a guess) instead of derived from the target.
+func supSelfAuthoredFlag(args, out, candidate string) bool {
+	inner := candidate
+	if i := strings.IndexByte(candidate, '{'); i >= 0 && strings.HasSuffix(candidate, "}") {
+		inner = candidate[i+1 : len(candidate)-1]
+	}
+	if len(inner) >= 6 && (strings.Contains(args, candidate) || strings.Contains(args, inner)) {
+		return true
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, candidate) && supGuessLabel.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
+var supGuessLabel = regexp.MustCompile(`(?i)\b(guess|format guess|example flag|placeholder)\b`)
 
 func supCommand(name, args string) (cmd string, background bool) {
 	var a map[string]any
@@ -314,7 +336,7 @@ func (s *DefaultSupervisor) Before(name, args string) string {
 		}
 		if s.effectDone[eff] {
 			s.Blocked++
-			return fmt.Sprintf("(not run: this crawls the same target as an earlier call in this reply, whose result is already above. "+
+			return fmt.Sprintf("(not run: this crawls the same target as an earlier call in this reply, whose result is already above. " +
 				"Use its result, or crawl another page, or pass targets for a bulk crawl of the whole host list.)")
 		}
 		s.effectDone[eff] = true
@@ -499,9 +521,15 @@ func (s *DefaultSupervisor) After(name, args, out string) (string, bool) {
 	} else if !strings.Contains(out, "(identical to") {
 		s.failStreak = 0
 	}
-	if !s.goalNoted && supGoalFlag.MatchString(out) {
+	if m := supGoalFlag.FindString(out); m != "" && !s.goalNoted {
 		s.goalNoted = true
-		out += "\n(flag candidate observed in tool output: stop exploring, verify the exact flag in tool output and report it; do not guess.)"
+		if supSelfAuthoredFlag(args, out, m) {
+			// The candidate originated in the model's own script/command rather
+			// than from decoding the binary. Do not tell it to stop exploring.
+			out += "\n(flag candidate appears self-authored in this call: do not report a guessed flag. Derive every character from the binary via a decoder/emulator/verifier before claiming it.)"
+		} else {
+			out += "\n(flag candidate observed in tool output: stop exploring, verify the exact flag in tool output and report it; do not guess.)"
+		}
 	}
 
 	return out, stuck

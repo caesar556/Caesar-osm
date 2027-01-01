@@ -243,31 +243,47 @@ var toolRegistryHosts = []string{
 	"pypi.org", "files.pythonhosted.org", "proxy.golang.org", "sum.golang.org",
 	"github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
 	"github-releases.githubusercontent.com", "release-assets.githubusercontent.com",
-	"registry.npmjs.org",
+	"registry.npmjs.org", "api.nuget.org", "nuget.org", "az764295.vo.msecnd.net",
 }
 
 func registryIPs(ctx context.Context) []netip.Addr {
 	resolver := net.DefaultResolver
-	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	// Each host gets its own bounded probe: one shared 3s context starves
+	// later allowlisted registries (e.g. api.nuget.org) when earlier lookups
+	// are slow. Lookups run concurrently to keep setup fast.
+	addrsByHost := make([][]netip.Addr, len(toolRegistryHosts))
+	var wg sync.WaitGroup
+	for i, host := range toolRegistryHosts {
+		wg.Add(1)
+		go func(i int, host string) {
+			defer wg.Done()
+			probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			entries, err := resolver.LookupIPAddr(probe, host)
+			if err != nil {
+				return
+			}
+			for _, a := range entries {
+				na, ok := netip.AddrFromSlice(a.IP)
+				if !ok {
+					continue
+				}
+				ip := na.Unmap()
+				if ip.IsGlobalUnicast() && !ip.IsLoopback() {
+					addrsByHost[i] = append(addrsByHost[i], ip)
+				}
+			}
+		}(i, host)
+	}
+	wg.Wait()
 	seen := map[netip.Addr]bool{}
 	var out []netip.Addr
-	for _, host := range toolRegistryHosts {
-		addrs, err := resolver.LookupIPAddr(probe, host)
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			na, ok := netip.AddrFromSlice(a.IP)
-			if !ok {
-				continue
+	for _, addrs := range addrsByHost {
+		for _, ip := range addrs {
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
 			}
-			ip := na.Unmap()
-			if !ip.IsGlobalUnicast() || ip.IsLoopback() || seen[ip] {
-				continue
-			}
-			seen[ip] = true
-			out = append(out, ip)
 		}
 	}
 	return out

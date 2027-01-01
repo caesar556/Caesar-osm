@@ -16,20 +16,20 @@ import (
 type Kind string
 
 const (
-	KindCommand        Kind = "command"          // slash or !shell input, handled by CLI
-	KindGreeting       Kind = "greeting"         // short social opener
-	KindGoodbye        Kind = "goodbye"          // short social farewell
-	KindSmalltalk      Kind = "smalltalk"        // acknowledgements, thanks, short banter
-	KindQuestion       Kind = "question"         // informational/security question, no target action
-	KindInvestigation  Kind = "investigation"    // explicit or implied active investigation
-	KindCTF            Kind = "ctf"              // local/offline CTF challenge to solve autonomously
-	KindContinue       Kind = "continue"         // continue existing investigation
-	KindStop           Kind = "stop"             // stop/pause active work
-	KindStatus         Kind = "status"           // progress/status query
+	KindCommand         Kind = "command"          // slash or !shell input, handled by CLI
+	KindGreeting        Kind = "greeting"         // short social opener
+	KindGoodbye         Kind = "goodbye"          // short social farewell
+	KindSmalltalk       Kind = "smalltalk"        // acknowledgements, thanks, short banter
+	KindQuestion        Kind = "question"         // informational/security question, no target action
+	KindInvestigation   Kind = "investigation"    // explicit or implied active investigation
+	KindCTF             Kind = "ctf"              // local/offline CTF challenge to solve autonomously
+	KindContinue        Kind = "continue"         // continue existing investigation
+	KindStop            Kind = "stop"             // stop/pause active work
+	KindStatus          Kind = "status"           // progress/status query
 	KindExplainFindings Kind = "explain_findings" // explain results from current or prior session
-	KindReport         Kind = "report"           // produce structured report
-	KindChangeTask     Kind = "change_task"      // replace current objective
-	KindClarification  Kind = "clarification"    // empty or missing essential information
+	KindReport          Kind = "report"           // produce structured report
+	KindChangeTask      Kind = "change_task"      // replace current objective
+	KindClarification   Kind = "clarification"    // empty or missing essential information
 )
 
 // Context is the conversation and investigation state relevant to routing.
@@ -64,7 +64,7 @@ var TargetExtractor func(string) (string, []string)
 var (
 	exitRE = regexp.MustCompile(`(?i)^(?:exit|quit)$`)
 
-	stopExactRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:stop|pause|cancel|abort|halt|kill|terminate|stand\s+down|never\s?mind|forget\s+it)(?:\s+(?:the\s+)?(?:investigation|scan|scanning|task|run|attack|operation|job|work|testing|everything))?(?:\s+(?:now|please|already))?[.!?]*$`)
+	stopExactRE  = regexp.MustCompile(`(?i)^(?:please\s+)?(?:stop|pause|cancel|abort|halt|kill|terminate|stand\s+down|never\s?mind|forget\s+it)(?:\s+(?:the\s+)?(?:investigation|scan|scanning|task|run|attack|operation|job|work|testing|everything))?(?:\s+(?:now|please|already))?[.!?]*$`)
 	stopActionRE = regexp.MustCompile(`(?i)\b(?:stop|cancel|abort|pause|halt|terminate|kill)\b[^.!?\n]{0,40}\b(?:investigation|scan|scanning|task|attack|operation|job|run|testing|what\s+you'?re\s+doing)\b`)
 
 	statusRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:status|progress|(?:show|give(?:\s+me)?|what(?:'s|\s+is)?|tell\s+me(?:\s+the)?)\s+(?:the\s+)?(?:current\s+)?(?:status|progress|state|tasks?|findings?|results?)|what\s+(?:did|have|has)\s+you\s+(?:find|found|done)|how'?s\s+(?:it\s+going|the\s+investigation\s+going)|show\s+findings?|list\s+findings?)[.!?]*$`)
@@ -109,7 +109,7 @@ var (
 	// Local CTF / challenge solving requests: route to the /ctf workflow so
 	// the autonomous investigation runs in the local file sandbox instead of
 	// the conversational chat path.
-	ctfRequestRE = regexp.MustCompile(`(?i)\b(?:ctf|challenge|flag|r0t4t0r|teaserbutton)\b`)
+	ctfRequestRE   = regexp.MustCompile(`(?i)\b(?:ctf|challenge|flag|r0t4t0r|teaserbutton)\b`)
 	localFileRefRE = regexp.MustCompile(`(?i)(?:\.exe|\.elf|\.bin|\.apk|\.zip|\.rar|\.tar|\.gz|\.py|\.txt|/home/|/tmp/|\bpath\b|\bfolder\b|\bdirectory\b|\bin\s+this\b|\bthis\s+ctf\b)`)
 
 	questionStartRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:what(?:'s|\s+is|\s+are|\s+does|\s+did)?|who(?:'s|\s+is)?|why(?:'s|\s+is|\s+does|\s+did)?|how(?:'s|\s+do|\s+does|\s+did|\s+can|\s+would|\s+should|\s+to)?|when|where|which|whose|is|are|do|does|did|can|could|would|should|will|tell\s+me|explain|describe|define|compare|summarize|summarise|search\s+(?:the\s+)?web|look\s+up|research|whats)\b`)

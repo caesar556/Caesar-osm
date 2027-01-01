@@ -195,3 +195,10 @@ Use [field-notes.md](field-notes.md) after the first round of triage when you kn
 - Technique notes: anti-debug bypass, VM analysis, x86-64 gotchas, iterative solvers, Unicorn, timing side channels
 - Platform notes: Godot, Roblox, macOS/iOS, embedded firmware, kernel drivers, game engines, Swift, Kotlin, Go, Rust, D
 - Case notes: modern CTF-specific reversing patterns and older classic challenge patterns
+
+## .NET / ConfuserEx string-fragment challenges
+
+1. Decompile first: `tool_ensure ensure ilspycmd` (uses `dotnet tool install ilspycmd --tool-path .osm-tools` when `dotnet` is present), then `ilspycmd TARGET.exe > decompiled.cs`. If `ilspycmd` is blocked, parse `#US`/`#Strings` heaps with Python + `System.Reflection.Metadata`, and disassemble IL method bodies to recover opcodes.
+2. ConfuserEx reorders fragments with an opaque `while(true)` switch state machine of the form `int num = <seed>; while(true) { uint num2 = (uint)(num ^ <xor>); switch (num2 % <N>) { case k: ...; num = (int)((num2 * <mul>) ^ <next_xor>); continue; } break; }`.
+3. **Simulate the uint32 state machine** starting from the seed in C#/Python `uint32` arithmetic: at each step compute `num2 = (uint)(num ^ xor)`, take `num2 % N`, record the case body (`list.Add("...")`, `text3 = ...`, `array = ...`), then update `num` from that case's exact `mul`/`xor` expression, and stop at the `break` case. Concatenate fragments in the simulated order, using the exact return expression (watch for `string.Concat`/`string.Join` ordering and any `P_0` argument). See [confuserex-switch.md](confuserex-switch.md) for a ready-to-run simulator and worked example.
+4. **Never hardcode or guess a candidate flag in a script.** Print the derived string directly from the simulation/return expression so tool output is genuinely computed from the binary. Report the answer in the exact format the challenge produces — a bare hex hash must not be wrapped in `flag{...}` unless the binary builds that wrapper.

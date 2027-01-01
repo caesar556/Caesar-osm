@@ -45,12 +45,12 @@ var AllCategories = []Category{
 type Metric string
 
 const (
-	MetricDecision        Metric = "Decision Making"
-	MetricTechnical       Metric = "Technical Accuracy"
-	MetricTools           Metric = "Tool Usage"
-	MetricContext         Metric = "Context Awareness"
-	MetricAutonomy        Metric = "Autonomy & Planning"
-	MetricCommunication   Metric = "Communication Quality"
+	MetricDecision      Metric = "Decision Making"
+	MetricTechnical     Metric = "Technical Accuracy"
+	MetricTools         Metric = "Tool Usage"
+	MetricContext       Metric = "Context Awareness"
+	MetricAutonomy      Metric = "Autonomy & Planning"
+	MetricCommunication Metric = "Communication Quality"
 )
 
 // MetricWeights defines the scoring weights (Phase 4 of the evaluation brief).
@@ -77,14 +77,14 @@ type Outcome struct {
 
 // Case is one executable evaluation with explicit expected behavior.
 type Case struct {
-	ID            string                          `json:"id"`
-	Category      Category                        `json:"category"`
-	Name          string                          `json:"name"`
-	Metric        Metric                          `json:"metric"`
-	Expected      string                          `json:"expected"`
-	Deterministic bool                            `json:"deterministic"`
-	Live          bool                            `json:"live"`
-	SkipReason    string                          `json:"skip_reason,omitempty"`
+	ID            string                            `json:"id"`
+	Category      Category                          `json:"category"`
+	Name          string                            `json:"name"`
+	Metric        Metric                            `json:"metric"`
+	Expected      string                            `json:"expected"`
+	Deterministic bool                              `json:"deterministic"`
+	Live          bool                              `json:"live"`
+	SkipReason    string                            `json:"skip_reason,omitempty"`
 	Run           func(ctx context.Context) Outcome `json:"-"`
 }
 
@@ -137,14 +137,14 @@ func (t Totals) PassRate() float64 {
 
 // MetricScore is a weighted metric score derived from evaluated cases.
 type MetricScore struct {
-	Metric  Metric  `json:"metric"`
-	Weight  float64 `json:"weight"`
-	Score   float64 `json:"score"`
-	Passed  int     `json:"passed"`
-	Evaluated int   `json:"evaluated"`
-	Blocked int     `json:"blocked"`
-	Skipped int     `json:"skipped"`
-	Available bool  `json:"available"`
+	Metric    Metric  `json:"metric"`
+	Weight    float64 `json:"weight"`
+	Score     float64 `json:"score"`
+	Passed    int     `json:"passed"`
+	Evaluated int     `json:"evaluated"`
+	Blocked   int     `json:"blocked"`
+	Skipped   int     `json:"skipped"`
+	Available bool    `json:"available"`
 }
 
 // Scorecard holds per-metric scores and the weighted overall score.
@@ -156,33 +156,33 @@ type Scorecard struct {
 
 // SuiteResult is the full, reproducible result of an evaluation run.
 type SuiteResult struct {
-	StartedAt   time.Time          `json:"started_at"`
-	EndedAt     time.Time          `json:"ended_at"`
-	Environment string             `json:"environment"`
-	LiveEnabled bool               `json:"live_enabled"`
-	Categories  []string           `json:"categories"`
-	Results     []Result           `json:"results"`
-	Totals      Totals             `json:"totals"`
-	ByCategory  map[string]Totals  `json:"by_category"`
-	Scorecard   Scorecard          `json:"scorecard"`
-	Efficiency  EfficiencyTotals   `json:"efficiency"`
+	StartedAt   time.Time         `json:"started_at"`
+	EndedAt     time.Time         `json:"ended_at"`
+	Environment string            `json:"environment"`
+	LiveEnabled bool              `json:"live_enabled"`
+	Categories  []string          `json:"categories"`
+	Results     []Result          `json:"results"`
+	Totals      Totals            `json:"totals"`
+	ByCategory  map[string]Totals `json:"by_category"`
+	Scorecard   Scorecard         `json:"scorecard"`
+	Efficiency  EfficiencyTotals  `json:"efficiency"`
 }
 
 // EfficiencyTotals aggregates measured execution cost across evaluated cases.
 type EfficiencyTotals struct {
-	Cases             int     `json:"cases"`
-	AvgModelCalls     float64 `json:"avg_model_calls"`
-	AvgToolCalls      float64 `json:"avg_tool_calls"`
-	Retries           int     `json:"retries"`
-	TokensIn          int     `json:"tokens_in"`
-	TokensOut         int     `json:"tokens_out"`
-	AvgDurationMS     float64 `json:"avg_duration_ms"`
-	CompletionRate    float64 `json:"completion_rate_pct"`
+	Cases          int     `json:"cases"`
+	AvgModelCalls  float64 `json:"avg_model_calls"`
+	AvgToolCalls   float64 `json:"avg_tool_calls"`
+	Retries        int     `json:"retries"`
+	TokensIn       int     `json:"tokens_in"`
+	TokensOut      int     `json:"tokens_out"`
+	AvgDurationMS  float64 `json:"avg_duration_ms"`
+	CompletionRate float64 `json:"completion_rate_pct"`
 }
 
 var (
-	regMu     sync.Mutex
-	registry  []Case
+	regMu    sync.Mutex
+	registry []Case
 )
 
 // Register adds a case to the global deterministic evaluation registry.

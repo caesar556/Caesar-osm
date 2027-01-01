@@ -1,8 +1,8 @@
 package main
 
 import (
-	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/eval"
+	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/intent"
 	"caesar-osm/modules/loop"
 	"caesar-osm/modules/scope"

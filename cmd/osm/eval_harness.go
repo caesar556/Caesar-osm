@@ -76,11 +76,11 @@ type evalRequest struct {
 
 // evalMockModel serves scripted OpenAI-compatible responses and records every request.
 type evalMockModel struct {
-	mu        sync.Mutex
-	replies   []evalScriptedResponse
-	requests  []evalRequest
-	server    *httptest.Server
-	fallback  evalScriptedResponse
+	mu       sync.Mutex
+	replies  []evalScriptedResponse
+	requests []evalRequest
+	server   *httptest.Server
+	fallback evalScriptedResponse
 }
 
 func newEvalMockModel(replies ...evalScriptedResponse) *evalMockModel {
@@ -198,7 +198,7 @@ func evalSearchServer() *evalFixtureSearch {
 	return s
 }
 
-func (s *evalFixtureSearch) Close() { s.server.Close() }
+func (s *evalFixtureSearch) Close()      { s.server.Close() }
 func (s *evalFixtureSearch) URL() string { return s.server.URL }
 
 func evalTempDir() string {
@@ -386,6 +386,6 @@ func evalRegister(id string, cat eval.Category, metric eval.Metric, name, expect
 	eval.Register(eval.Case{
 		ID: id, Category: cat, Metric: metric, Name: name, Expected: expected,
 		Deterministic: true,
-		Run: run,
+		Run:           run,
 	})
 }

@@ -77,6 +77,7 @@ func (s *State) Obs() []evidence.Obs {
 			Tool:    e.Tool,
 			Target:  e.Target,
 			Input:   e.Input,
+			Args:    e.Args,
 			SHA256:  e.SHA256,
 			Ran:     e.Ran,
 			Blocked: !e.Ran,

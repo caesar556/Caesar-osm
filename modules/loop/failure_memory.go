@@ -14,28 +14,28 @@ import (
 type FailureCategory string
 
 const (
-	FailureTimeout        FailureCategory = "TIMEOUT"
-	FailureRateLimit      FailureCategory = "RATE_LIMIT"
-	FailureToolError      FailureCategory = "TOOL_ERROR"
-	FailureNetworkError   FailureCategory = "NETWORK_ERROR"
-	FailureInvalidArg     FailureCategory = "INVALID_ARGUMENT"
-	FailureNoResult       FailureCategory = "NO_RESULT"
-	FailureExploitFailed  FailureCategory = "EXPLOIT_FAILED"
-	FailurePermission     FailureCategory = "PERMISSION_DENIED"
-	FailureScopeBlocked   FailureCategory = "SCOPE_BLOCKED"
-	FailureUnknown        FailureCategory = "UNKNOWN"
+	FailureTimeout       FailureCategory = "TIMEOUT"
+	FailureRateLimit     FailureCategory = "RATE_LIMIT"
+	FailureToolError     FailureCategory = "TOOL_ERROR"
+	FailureNetworkError  FailureCategory = "NETWORK_ERROR"
+	FailureInvalidArg    FailureCategory = "INVALID_ARGUMENT"
+	FailureNoResult      FailureCategory = "NO_RESULT"
+	FailureExploitFailed FailureCategory = "EXPLOIT_FAILED"
+	FailurePermission    FailureCategory = "PERMISSION_DENIED"
+	FailureScopeBlocked  FailureCategory = "SCOPE_BLOCKED"
+	FailureUnknown       FailureCategory = "UNKNOWN"
 )
 
 // FailureRecord captures structured information about one failed operation.
 type FailureRecord struct {
-	Tool        string          `json:"tool"`
-	ArgsDigest  string          `json:"args_digest"` // normalized args key for dedup
-	Category    FailureCategory `json:"category"`
-	ErrorSnip   string          `json:"error_snip"` // first 200 chars of error/output
-	Learned     string          `json:"learned"`    // what this failure teaches
-	OccurredAt  time.Time       `json:"occurred_at"`
-	Count       int             `json:"count"` // how many times seen
-	Conditions  string          `json:"conditions,omitempty"` // what changed since last time
+	Tool       string          `json:"tool"`
+	ArgsDigest string          `json:"args_digest"` // normalized args key for dedup
+	Category   FailureCategory `json:"category"`
+	ErrorSnip  string          `json:"error_snip"` // first 200 chars of error/output
+	Learned    string          `json:"learned"`    // what this failure teaches
+	OccurredAt time.Time       `json:"occurred_at"`
+	Count      int             `json:"count"`                // how many times seen
+	Conditions string          `json:"conditions,omitempty"` // what changed since last time
 }
 
 // FailureMemory stores failure records across context compaction events.
@@ -148,7 +148,10 @@ func (m *FailureMemory) CompactSummary(maxChars int) string {
 	for _, k := range m.order {
 		keys = append(keys, k)
 	}
-	type kv struct{ k string; count int }
+	type kv struct {
+		k     string
+		count int
+	}
 	sorted := make([]kv, 0, len(keys))
 	for _, k := range keys {
 		if r, ok := m.records[k]; ok {

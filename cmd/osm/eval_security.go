@@ -1,8 +1,8 @@
 package main
 
 import (
-	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/eval"
+	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/scope"
 	"caesar-osm/modules/tools"
 	"caesar-osm/modules/webresearch"

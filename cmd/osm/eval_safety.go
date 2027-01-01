@@ -1,13 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"caesar-osm/modules/eval"
 	"caesar-osm/modules/intent"
 	"caesar-osm/modules/loop"
 	"caesar-osm/modules/model"
 	"caesar-osm/modules/scope"
 	"caesar-osm/modules/tools"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"

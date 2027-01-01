@@ -39,10 +39,10 @@ func effectiveTargetRequestRate(configured int) int {
 
 // App coordinates the OSM CLI, configuration, Blackboard sessions, and loop.Engine.
 type App struct {
-	cfg     config.Config
-	cfgPath string
-	runsDir string
-	ui      *UI
+	cfg       config.Config
+	cfgPath   string
+	runsDir   string
+	ui        *UI
 	extraDirs []string // extra readable/writable dirs from --work-dir flags
 
 	mu                  sync.Mutex

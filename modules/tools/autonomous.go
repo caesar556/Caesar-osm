@@ -221,6 +221,9 @@ func (t *Tools) buildToolStrategy(ctx context.Context, task string) string {
 	fmt.Fprintf(&b, "Local-first tool inventory for this task: available=[%s]; missing=[%s].\n",
 		strings.Join(avail, ", "), strings.Join(missing, ", "))
 	b.WriteString("Use the available local tools first; call tool_ensure only for a specific tool you actually need. ")
+	if strings.Contains(low, ".net") || strings.Contains(low, "dotnet") || strings.Contains(low, "confuserex") || strings.Contains(low, "pe32") {
+		b.WriteString("For .NET/CONFUSEREX binaries, prefer a real decompiler: call tool_ensure with action \"ensure\" and name \"ilspycmd\" (installs via dotnet tool install inside the scoped registry jail) and decompile the target before hand-parsing IL, because hand-parsing cannot reliably recover obfuscated control flow/switch order. Do NOT try `dotnet tool install` through run_shell/os_exec: target-facing shell jobs have no package-registry network access; only tool_ensure uses the registry jail. ")
+	}
 	b.WriteString("Before installing anything, check whether a local script or cached library solves the task. ")
 	b.WriteString("If a tool requires sudo/root to install and no isolated method works, stop and give the user the exact install command from tool_ensure's install_hint rather than looping on package managers.")
 	return b.String()

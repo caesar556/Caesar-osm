@@ -2,9 +2,13 @@ package evidence
 
 // Obs represents one executed tool call.
 type Obs struct {
-	ID      string `json:"id"`
-	Tool    string `json:"tool,omitempty"`
-	Input   string `json:"input"`
+	ID    string `json:"id"`
+	Tool  string `json:"tool,omitempty"`
+	Input string `json:"input"`
+	// Args is the raw call arguments (e.g. full os_script source). It is used
+	// only for provenance checks so self-authored flag literals cannot pass as
+	// tool-discovered evidence.
+	Args    string `json:"-"`
 	Out     string `json:"out,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
 	Ran     bool   `json:"ran,omitempty"`

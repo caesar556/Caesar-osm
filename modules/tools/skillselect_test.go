@@ -84,6 +84,16 @@ func TestToolStrategyReportsLocalInventory(t *testing.T) {
 	}
 }
 
+func TestToolStrategyRecommendsIlspycmdForDotNet(t *testing.T) {
+	runner := &mockStrategyRunner{}
+	mgr := toolmanager.NewManager(toolmanager.NewRegistry(), runner, nil)
+	tool := &Tools{toolMgr: mgr}
+	g := tool.OfferToolStrategy(context.Background(), "Solve this .NET ConfuserEx PE32 challenge and find the flag")
+	if !strings.Contains(g, "tool_ensure") || !strings.Contains(g, "ilspycmd") {
+		t.Fatalf("dotnet strategy should recommend tool_ensure ensure ilspycmd: %s", g)
+	}
+}
+
 type mockStrategyRunner struct{}
 
 func (mockStrategyRunner) Run(ctx context.Context, argv []string) (string, string, int, error) {

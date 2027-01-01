@@ -15,6 +15,7 @@ import (
 	"caesar-osm/modules/model"
 	"caesar-osm/modules/tools"
 )
+
 // capProvider is a minimal model.Provider that records the MaxTokens it was called with.
 type capProvider struct {
 	caps    model.Capabilities

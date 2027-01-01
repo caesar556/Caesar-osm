@@ -5,6 +5,7 @@ import (
 	"caesar-osm/modules/caido"
 	"caesar-osm/modules/config"
 	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/execution"
 	"caesar-osm/modules/exploitation"
 	"caesar-osm/modules/intel"
@@ -290,8 +291,13 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		CoverageMatrix: cov,
 		Graph:          g,
 		ContextBuilder: loop.PriorityContextBuilder{},
-		OnVerified: func(claim, execInput, execOutput string) {
+		OnVerified: func(claim, execInput, execArgs, execOutput string) {
 			if home == "" {
+				return
+			}
+			// Never persist a flag lesson from a self-authored/guessed flag;
+			// only execution-derived values become reusable lessons.
+			if evidence.Flags(claim) != nil && !evidence.VerifiedFlagProvenance(claim, execInput, execArgs, execOutput) {
 				return
 			}
 			// Save reusable verified technique lessons from local execution only.

@@ -92,12 +92,12 @@ type Engine struct {
 	Sup            Supervisor
 	Hooks          hooks.Hooks // the user's scripts around each call
 	Planner        RuntimePlanner
-	CoverageMatrix *coverage.Matrix   // 2.0 coverage matrix
-	Graph          *attackgraph.Graph // 2.0 queryable asset & exploration graph
-	ContextBuilder ContextBuilder     // 2.0 priority-ordered context builder
-	Intel          *intel.Manager     // persistent memory, domain workspaces & local learning
-	Domain         string             // active engagement domain for Intel reporting
-	OnVerified     func(claim, execInput, execOutput string) // optional verified-lesson hook
+	CoverageMatrix *coverage.Matrix                                    // 2.0 coverage matrix
+	Graph          *attackgraph.Graph                                  // 2.0 queryable asset & exploration graph
+	ContextBuilder ContextBuilder                                      // 2.0 priority-ordered context builder
+	Intel          *intel.Manager                                      // persistent memory, domain workspaces & local learning
+	Domain         string                                              // active engagement domain for Intel reporting
+	OnVerified     func(claim, execInput, execArgs, execOutput string) // optional verified-lesson hook
 	Cfg            Config
 
 	// Learned from provider 413/429 responses with an explicit per-minute token limit.
@@ -111,19 +111,19 @@ type Engine struct {
 	crewMu   sync.Mutex // protects crew and helper fields
 	crew     []*helper  // the conversation's helpers, id = index+1; only the turn's goroutine adds
 	slots    chan struct{}
-	logMu    sync.Mutex // helpers report progress too: one event at a time
+	logMu    sync.Mutex     // helpers report progress too: one event at a time
 	failures *FailureMemory // structured failure memory, persists across attempts and compaction
 
-	apMu    sync.Mutex      // guards the cached attack-path prompt section
-	apCache attackPathCache
-	intelMu sync.Mutex // guards the cached engagement context section
-	intelTk string
-	intelTx string
+	apMu         sync.Mutex // guards the cached attack-path prompt section
+	apCache      attackPathCache
+	intelMu      sync.Mutex // guards the cached engagement context section
+	intelTk      string
+	intelTx      string
 	schemaMu     sync.Mutex // guards the phase-filtered tool schema cache
 	schemaKey    string
 	schemaCached json.RawMessage
-	exploitSeen  bool // an exploitation-family tool ran: recon schema phase over
-	snapShrink   bool // an overflow retry wants the smallest sound snapshot
+	exploitSeen  bool       // an exploitation-family tool ran: recon schema phase over
+	snapShrink   bool       // an overflow retry wants the smallest sound snapshot
 	graphMu      sync.Mutex // guards incremental graph/planner sync counters
 	graphDone    graphProgress
 	plannerKey   string
@@ -164,10 +164,10 @@ const (
 	// execution record, the rendered per-turn context summarizes them, and the
 	// Box spill files retain the complete raw output for later retrieval.
 	keepOutputs = 2
-	huntSteps    = 10    // left when a hunt hears what is open, if it hasn't wanted to end before
-	huntCalls    = 5     // requests with test accounts that make a turn a hunt
-	clearHead    = 200   // chars a cleared output keeps from its start
-	replyFloor   = 512   // least completion allowance once a TPM limit is learned
+	huntSteps   = 10  // left when a hunt hears what is open, if it hasn't wanted to end before
+	huntCalls   = 5   // requests with test accounts that make a turn a hunt
+	clearHead   = 200 // chars a cleared output keeps from its start
+	replyFloor  = 512 // least completion allowance once a TPM limit is learned
 )
 
 // estTokens estimates prompt tokens for a run of messages using the same
@@ -745,15 +745,15 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 		}
 	}
 	if e.OnVerified != nil && v.OK && v.ExecID != "" {
-		var input, output string
+		var input, args, output string
 		for _, ex := range e.State.Execs() {
 			if ex.ID == v.ExecID {
-				input, output = ex.Input, ex.Out
+				input, args, output = ex.Input, ex.Args, ex.Out
 				break
 			}
 		}
 		if input != "" {
-			e.OnVerified(v.Claim, input, output)
+			e.OnVerified(v.Claim, input, args, output)
 		}
 	}
 	_ = e.auditWrite("verdict", map[string]any{"claim": v.Claim, "correlation_id": v.CorrelationID, "candidate_status": v.CandidateStatus,

@@ -22,6 +22,19 @@ func TestSupervisorInstallLoopAndGoalSignal(t *testing.T) {
 	}
 }
 
+func TestSupervisorSelfAuthoredFlagDoesNotStopExploring(t *testing.T) {
+	s := &DefaultSupervisor{MaxCalls: 100}
+	args := `{"name":"check_hash.py","language":"python","content":"hash_str = \"6879017f0bdf33b5d1aeeb2708d7783f\""}`
+	out := "Flag format guess: flag{6879017f0bdf33b5d1aeeb2708d7783f}\n"
+	got, _ := s.After("os_script", args, out)
+	if strings.Contains(got, "stop exploring") {
+		t.Fatalf("self-authored flag must not trigger stop-exploring nudge, got %q", got)
+	}
+	if !strings.Contains(got, "self-authored") {
+		t.Fatalf("expected self-authored warning, got %q", got)
+	}
+}
+
 func TestSupervisorFailureRecoveryNudge(t *testing.T) {
 	s := &DefaultSupervisor{MaxCalls: 100}
 	var out string

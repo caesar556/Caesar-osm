@@ -64,14 +64,14 @@ func multiToolCallJSON(calls ...struct {
 }
 
 type unitRig struct {
-	eng     *Engine
-	fake    *fakeModel
-	srvURL  string
-	dir     string
-	run     string
-	log     bytes.Buffer
-	state   *blackboard.State
-	kill    string
+	eng    *Engine
+	fake   *fakeModel
+	srvURL string
+	dir    string
+	run    string
+	log    bytes.Buffer
+	state  *blackboard.State
+	kill   string
 }
 
 func newUnitRig(t *testing.T, replies ...string) *unitRig {
