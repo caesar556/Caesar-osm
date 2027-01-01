@@ -257,6 +257,12 @@ func (a *App) handleCTF(ctx context.Context, arg string) {
 	arg = strings.TrimSpace(arg)
 	resolved := ctfResolvePaths(arg)
 
+	// Remember the challenge location: the engine's flag gate uses it to decide
+	// which executions are challenge-derived proof.
+	a.mu.Lock()
+	a.ctfDir = resolved.workDir
+	a.mu.Unlock()
+
 	// Register all discovered directories plus cwd so bare /ctf works and the
 	// agent can reach sibling files the user mentioned in the description.
 	dirs := slices.Clone(resolved.extraDirs)

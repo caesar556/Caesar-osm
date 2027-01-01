@@ -10,6 +10,26 @@ import (
 
 var lessonSlugRE = regexp.MustCompile(`[^a-z0-9]+`)
 
+// flagLiteralRE matches flag-shaped literals (flag{...}, OSM{...}, picoCTF{...}).
+// Learned lessons must never persist them: a stored flag literal re-enters later
+// sessions through lesson listings and loads, and the evidence gate would then
+// accept that old flag as if a tool had derived it in the new challenge.
+var flagLiteralRE = regexp.MustCompile(`\b[A-Za-z0-9_]{1,20}\{[^\s{}]{3,100}\}`)
+
+// StripFlags replaces every flag-shaped literal in s with "[flag]".
+func StripFlags(s string) string {
+	return flagLiteralRE.ReplaceAllString(s, "[flag]")
+}
+
+// scrubLesson redacts flag literals and lesson-store references from text that
+// is about to be persisted as reusable guidance.
+func scrubLesson(s string) string {
+	s = StripFlags(s)
+	s = strings.ReplaceAll(s, "/.osm/lessons", "<lessons-store>")
+	s = strings.ReplaceAll(s, "/.osm/skills", "<skills-store>")
+	return strings.TrimSpace(s)
+}
+
 // Lesson describes a reusable, execution-verified technique saved for future runs.
 type Lesson struct {
 	Name        string
@@ -32,6 +52,7 @@ func SaveLesson(base, name, title, description, body string) (string, error) {
 	if base == "" || name == "" || title == "" || description == "" || strings.TrimSpace(body) == "" {
 		return "", os.ErrInvalid
 	}
+	name, title, description, body = scrubLesson(name), scrubLesson(title), scrubLesson(description), scrubLesson(body)
 	slug := strings.Trim(lessonSlugRE.ReplaceAllString(strings.ToLower(name), "-"), "-")
 	if len(slug) < 4 {
 		slug = "lesson-" + slug

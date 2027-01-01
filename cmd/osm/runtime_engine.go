@@ -29,6 +29,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	pol := a.policy
 	dir := a.sessionDir
 	id := a.sessionID
+	ctfDir := a.ctfDir
 	a.mu.Unlock()
 
 	gw, execCli, execCfg, err := a.cfg.BuildGateway(
@@ -276,6 +277,29 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	for _, cell := range st.Coverage() {
 		cov.Upsert(cell)
 	}
+	// Local CTF runs seed one coverage cell so coverage_assess always has a real
+	// cell to record against ("solve-challenge"/"ctf-*" playbook names map to it),
+	// and remember the challenge directory the flag proof must reference.
+	flagTarget := strings.TrimSpace(ctfDir)
+	if flagTarget == "" {
+		for _, d := range a.extraDirs {
+			if d != "" {
+				flagTarget = d
+				break
+			}
+		}
+	}
+	if a.activeCTF {
+		cov.Upsert(coverage.CoverageCell{
+			Asset:    "ctf",
+			Endpoint: "solve",
+			// Parameter intentionally empty: the cell key stays "ctf|solve||flag-capture".
+			VulnClass: "flag-capture",
+			Priority: 1,
+			Reason:    "Local CTF challenge: capture the flag from the challenge artifacts.",
+		})
+		st.SetCoverage(cov.Cells())
+	}
 	g.LoadSnapshot(st.Graph())
 	eng := &loop.Engine{
 		Model:          execCli,
@@ -288,6 +312,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		Hooks:          a.cfg.Hooks,
 		Intel:          a.intelMgr,
 		Domain:         domain,
+		FlagTarget:     flagTarget,
 		CoverageMatrix: cov,
 		Graph:          g,
 		ContextBuilder: loop.PriorityContextBuilder{},
@@ -301,10 +326,18 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 				return
 			}
 			// Save reusable verified technique lessons from local execution only.
+			// Lessons are keyed by technique and scrubbed of flag literals: a
+			// stored flag would re-enter later sessions through lesson listings
+			// and loads, and the evidence gate must never see an old flag as
+			// proof of a new challenge.
 			if lessons := filepath.Join(home, ".osm", "lessons"); lessons != "" {
-				body := "Verified command: " + tools.FirstLine(execInput) + "\nResult excerpt: " + tools.FirstLine(execOutput) + "\n"
-				_, _ = tools.SaveLesson(lessons, "verified-"+claim, "Verified technique: "+claim,
-					"Use when solving a similar challenge requiring "+tools.FirstLine(execInput)+".", body)
+				technique := tools.StripFlags(tools.FirstLine(execInput))
+				if strings.TrimSpace(technique) == "" {
+					technique = "local technique"
+				}
+				body := "Verified command: " + technique + "\nResult excerpt: " + tools.StripFlags(tools.FirstLine(execOutput)) + "\n"
+				_, _ = tools.SaveLesson(lessons, "verified-technique-"+technique, "Verified technique (flag redacted)",
+					"Use when a similar challenge needs: "+technique, body)
 			}
 		},
 		Cfg: loop.Config{

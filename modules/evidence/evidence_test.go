@@ -18,7 +18,7 @@ func verdict(t *testing.T, vs []Verdict, claim string) Verdict {
 
 func TestCheckKnownSolve(t *testing.T) {
 	obs := []Obs{{Ran: true, ID: "e1", Input: "ls", Out: "note.txt"}, {Ran: true, ID: "e2", Input: "base32 -d note.txt", Out: "OSM{b4se32_d3c0ded}"}}
-	vs := VerifyFlags("The flag is OSM{b4se32_d3c0ded}", "CTF challenge (crypto): ...", obs, true)
+	vs := VerifyFlags("The flag is OSM{b4se32_d3c0ded}", "CTF challenge (crypto): ...", obs, true, "")
 	v := verdict(t, vs, "OSM{b4se32_d3c0ded}")
 	if !v.OK || v.ExecID != "e2" {
 		t.Fatalf("want accepted with proof e2, got %+v", v)
@@ -27,7 +27,7 @@ func TestCheckKnownSolve(t *testing.T) {
 
 func TestCheckFabricatedFlagRejected(t *testing.T) {
 	obs := []Obs{{Ran: true, ID: "e1", Input: "cat cipher.txt", Out: "Uryyb"}}
-	v := verdict(t, VerifyFlags("OSM{m4de_up_fl4g}", "", obs, true), "OSM{m4de_up_fl4g}")
+	v := verdict(t, VerifyFlags("OSM{m4de_up_fl4g}", "", obs, true, ""), "OSM{m4de_up_fl4g}")
 	if v.OK || !strings.Contains(v.Reason, "does not appear") {
 		t.Fatalf("want rejected (not in any output), got %+v", v)
 	}
@@ -36,7 +36,7 @@ func TestCheckFabricatedFlagRejected(t *testing.T) {
 func TestCheckModelTypedRejected(t *testing.T) {
 	// echo OSM{guess} "prints" the flag, but the model wrote it: not evidence
 	obs := []Obs{{Ran: true, ID: "e1", Input: "echo OSM{gu3ssed_flag}", Out: "OSM{gu3ssed_flag}"}}
-	v := verdict(t, VerifyFlags("OSM{gu3ssed_flag}", "", obs, true), "OSM{gu3ssed_flag}")
+	v := verdict(t, VerifyFlags("OSM{gu3ssed_flag}", "", obs, true, ""), "OSM{gu3ssed_flag}")
 	if v.OK || !strings.Contains(v.Reason, "you typed") {
 		t.Fatalf("want rejected (typed by the model), got %+v", v)
 	}
@@ -49,7 +49,7 @@ func TestCheckScriptHardcodedFlagRejected(t *testing.T) {
 	args := `{"name":"check_hash.py","language":"python","content":"hash_str = \"6879017f0bdf33b5d1aeeb2708d7783f\"\nprint(\"Flag format guess: flag{\" + hash_str + \"}\")"}`
 	out := "Concatenated hash string: 6879017f0bdf33b5d1aeeb2708d7783f\nFlag format guess: " + claim + "\n"
 	obs := []Obs{{Ran: true, ID: "e8", Tool: "os_script", Input: "python script check_hash.py", Args: args, Out: out}}
-	v := verdict(t, VerifyFlags(claim, "", obs, true), claim)
+	v := verdict(t, VerifyFlags(claim, "", obs, true, ""), claim)
 	if v.OK {
 		t.Fatalf("self-authored script flag must be rejected, got %+v", v)
 	}
@@ -58,39 +58,71 @@ func TestCheckScriptHardcodedFlagRejected(t *testing.T) {
 	}
 }
 
-func TestCheckDerivedScriptFlagAccepted(t *testing.T) {
-	args := `{"name":"decode.py","language":"python","content":"import zlib,base64\nprint(base64.b64decode(zlib.decompress(data)).decode())"}`
-	obs := []Obs{{Ran: true, ID: "e3", Tool: "os_script", Input: "python script decode.py", Args: args, Out: "OSM{d3r1v3d_fr0m_b1n4ry}\n"}}
-	v := verdict(t, VerifyFlags("OSM{d3r1v3d_fr0m_b1n4ry}", "", obs, true), "OSM{d3r1v3d_fr0m_b1n4ry}")
-	if !v.OK {
-		t.Fatalf("derived script output must be accepted, got %+v", v)
+// A decoder script that only prints computed text is not flag proof on its own:
+// the session must also drive the challenge artifact. A script that references
+// the challenge location and spawns the artifact does count.
+func TestCheckScriptFlagNeedsChallengeExecution(t *testing.T) {
+	challenge := "/ctf/mission17"
+	decoderArgs := `{"name":"decode.py","language":"python","content":"import zlib,base64\nprint(base64.b64decode(zlib.decompress(data)).decode())"}`
+	decoder := []Obs{{Ran: true, ID: "e3", Tool: "os_script", Input: "python script decode.py", Args: decoderArgs, Out: "OSM{d3r1v3d_fr0m_b1n4ry}\n"}}
+	if v := verdict(t, VerifyFlags("OSM{d3r1v3d_fr0m_b1n4ry}", "", decoder, true, challenge), "OSM{d3r1v3d_fr0m_b1n4ry}"); v.OK {
+		t.Fatalf("bare decoder script must not prove a flag, got %+v", v)
 	}
-	if !VerifiedFlagProvenance("OSM{d3r1v3d_fr0m_b1n4ry}", obs[0].Input, obs[0].Args, obs[0].Out) {
+
+	runnerArgs := `{"name":"run.py","language":"python","content":"import subprocess\nsubprocess.run(['/ctf/mission17/challenge.bin', 'key'])"}`
+	runner := []Obs{{Ran: true, ID: "e4", Tool: "os_script", Input: "python script run.py", Args: runnerArgs, Out: "OK: OSM{d3r1v3d_fr0m_b1n4ry}\n"}}
+	v := verdict(t, VerifyFlags("OSM{d3r1v3d_fr0m_b1n4ry}", "", runner, true, challenge), "OSM{d3r1v3d_fr0m_b1n4ry}")
+	if !v.OK || v.ExecID != "e4" {
+		t.Fatalf("challenge-driving script output must be accepted, got %+v", v)
+	}
+	if !VerifiedFlagProvenance("OSM{d3r1v3d_fr0m_b1n4ry}", runner[0].Input, runner[0].Args, runner[0].Out) {
 		t.Fatal("VerifiedFlagProvenance must accept a derived flag")
 	}
 }
 
-func TestCheckDecodedInsideCounts(t *testing.T) {
-	// morse/t9 print the decoded text without the wrapper
-	for _, out := range []string{"HIDDEN_SIGNAL_42", "HIDDEN SIGNAL 42"} {
+// Lesson/playbook text that quotes an old flag must never prove a new claim:
+// load output is a prompt, not challenge-derived evidence.
+func TestCheckLessonQuotedFlagRejected(t *testing.T) {
+	claim := "OSM{0ld_ch4ll3nge_fl4g}"
+	lessonOut := "playbook verified-flag-0ld (its folder, read-only in the box: /home/u/.osm/lessons/verified-flag-0ld):\n# Verified technique - " + claim
+	obs := []Obs{
+		{Ran: true, ID: "e1", Tool: "load", Input: "verified-flag-0ld", Out: lessonOut},
+		{Ran: true, ID: "e2", Tool: "os_exec", Input: "strings /ctf/new/challenge.bin", Out: "no flag"},
+	}
+	if v := verdict(t, VerifyFlags(claim, "", obs, true, "/ctf/new"), claim); v.OK {
+		t.Fatalf("a flag quoted from a stored lesson must be rejected, got %+v", v)
+	}
+	if VerifiedFlagProvenance(claim, obs[0].Input, "", lessonOut) {
+		t.Fatal("VerifiedFlagProvenance must reject lesson-quoted flags")
+	}
+}
+
+// Wrapper fidelity: a decoded bare inner value is not the flag; only the
+// wrapper the tool actually printed counts.
+func TestCheckDecodedBareInnerRejected(t *testing.T) {
+	for _, out := range []string{"HIDDEN_SIGNAL_42", "HIDDEN SIGNAL 42", "decoded: in_the_box", "key=in the box"} {
 		obs := []Obs{{Ran: true, ID: "e1", Input: "morse sig.txt", Out: out}}
-		if v := verdict(t, VerifyFlags("OSM{HIDDEN_SIGNAL_42}", "", obs, true), "OSM{HIDDEN_SIGNAL_42}"); !v.OK {
-			t.Errorf("out %q: want accepted, got %+v", out, v)
+		if v := verdict(t, VerifyFlags("OSM{HIDDEN_SIGNAL_42}", "", obs, true, ""), "OSM{HIDDEN_SIGNAL_42}"); v.OK {
+			t.Errorf("out %q: bare decoded value must not pass as a flag, got %+v", out, v)
 		}
 	}
 	obs := []Obs{{Ran: true, ID: "e1", Input: "cat x", Out: "abc"}} // inside shorter than 8 chars: too easy to hit by chance
-	if v := verdict(t, VerifyFlags("OSM{abc}", "", obs, true), "OSM{abc}"); v.OK {
+	if v := verdict(t, VerifyFlags("OSM{abc}", "", obs, true, ""), "OSM{abc}"); v.OK {
 		t.Errorf("short inside accepted: %+v", v)
+	}
+	wrapped := []Obs{{Ran: true, ID: "e1", Input: "morse sig.txt", Out: "EGCTF{HIDDEN_SIGNAL_42}"}}
+	if v := verdict(t, VerifyFlags("EGCTF{HIDDEN_SIGNAL_42}", "", wrapped, true, ""), "EGCTF{HIDDEN_SIGNAL_42}"); !v.OK {
+		t.Errorf("printed wrapper must be accepted, got %+v", v)
 	}
 }
 
 func TestCheckXorbruteGuesses(t *testing.T) {
 	out := "key=17 len=20 -> OSM{x0r_f0und_it}\nkey=18 len=20 -> FLAG{n0t_a_r3al_one}"
 	obs := []Obs{{Ran: true, ID: "e1", Input: "xorbrute P_E.exe", Out: out}}
-	if v := verdict(t, VerifyFlags("OSM{x0r_f0und_it}", "", obs, false), "OSM{x0r_f0und_it}"); !v.OK {
+	if v := verdict(t, VerifyFlags("OSM{x0r_f0und_it}", "", obs, false, ""), "OSM{x0r_f0und_it}"); !v.OK {
 		t.Errorf("exact flag in the format xorbrute found: want accepted, got %+v", v)
 	}
-	v := verdict(t, VerifyFlags("FLAG{n0t_a_r3al_one}", "", obs, false), "FLAG{n0t_a_r3al_one}")
+	v := verdict(t, VerifyFlags("FLAG{n0t_a_r3al_one}", "", obs, false, ""), "FLAG{n0t_a_r3al_one}")
 	if v.OK || !strings.Contains(v.Reason, "xorbrute") {
 		t.Errorf("FLAG{} placeholder guess: want rejected as a guess, got %+v", v)
 	}
@@ -99,7 +131,7 @@ func TestCheckXorbruteGuesses(t *testing.T) {
 func TestCheckFlagFromChallengeTextRejected(t *testing.T) {
 	task := "CTF challenge (misc): ... flag format: EGCTF{OUTPUT}"
 	obs := []Obs{{Ran: true, ID: "e1", Input: "cat challenge.txt", Out: "flag format: EGCTF{OUTPUT}"}}
-	v := verdict(t, VerifyFlags("EGCTF{OUTPUT}", task, obs, true), "EGCTF{OUTPUT}")
+	v := verdict(t, VerifyFlags("EGCTF{OUTPUT}", task, obs, true, ""), "EGCTF{OUTPUT}")
 	if v.OK || !strings.Contains(v.Reason, "challenge text") {
 		t.Fatalf("want rejected (example format), got %+v", v)
 	}
@@ -107,11 +139,11 @@ func TestCheckFlagFromChallengeTextRejected(t *testing.T) {
 
 func TestCheckAsPrintedUsesTheToolsWrapper(t *testing.T) {
 	obs := []Obs{{Ran: true, ID: "e1", Input: "bf hint.txt", Out: "EGCTF{br41nf_ck_ok}"}}
-	v := verdict(t, VerifyFlags("flag{br41nf_ck_ok}", "", obs, false), "EGCTF{br41nf_ck_ok}")
+	v := verdict(t, VerifyFlags("flag{br41nf_ck_ok}", "", obs, false, ""), "EGCTF{br41nf_ck_ok}")
 	if !v.OK || v.Given != "flag{br41nf_ck_ok}" {
 		t.Fatalf("no format named: want the printed EGCTF{...}, got %+v", v)
 	}
-	v = verdict(t, VerifyFlags("flag{br41nf_ck_ok}", "", obs, true), "flag{br41nf_ck_ok}")
+	v = verdict(t, VerifyFlags("flag{br41nf_ck_ok}", "", obs, true, ""), "flag{br41nf_ck_ok}")
 	if v.Claim != "flag{br41nf_ck_ok}" {
 		t.Fatalf("format named: keep the model's wrapper, got %+v", v)
 	}
@@ -197,15 +229,18 @@ func TestCheckWordInAPageIsNotAFlag(t *testing.T) {
 	page := "<title>Administrator login</title> <a href=index.html>home</a>\nindex.html\nrobots.txt"
 	for _, f := range []string{"flag{index.html}", "flag{Administrator}", "OSM{Administrator_login}", "flag{robots.txt}"} {
 		for _, named := range []bool{true, false} {
-			if v := VerifyFlags(f, "", []Obs{{Ran: true, ID: "e1", Input: "curl -s http://t/; ls", Out: page}}, named)[0]; v.OK {
+			if v := VerifyFlags(f, "", []Obs{{Ran: true, ID: "e1", Input: "curl -s http://t/; ls", Out: page}}, named, "")[0]; v.OK {
 				t.Errorf("%s accepted from a page: %+v", f, v)
 			}
 		}
 	}
-	for _, out := range []string{"decoded: in_the_box", "key=in the box", "  in_the_box\n", "x -> 'in_the_box'", "EGCTF{in_the_box}"} {
-		if v := VerifyFlags("OSM{in_the_box}", "", []Obs{{Ran: true, ID: "e1", Input: "solve", Out: out}}, true)[0]; !v.OK {
-			t.Errorf("a decoder's output %q refused: %+v", out, v)
+	for _, out := range []string{"decoded: in_the_box", "key=in the box", "  in_the_box\n", "x -> 'in_the_box'"} {
+		if v := VerifyFlags("OSM{in_the_box}", "", []Obs{{Ran: true, ID: "e1", Input: "solve", Out: out}}, true, "")[0]; v.OK {
+			t.Errorf("a bare decoded value %q must not pass as the flag: %+v", out, v)
 		}
+	}
+	if v := VerifyFlags("OSM{in_the_box}", "", []Obs{{Ran: true, ID: "e1", Input: "solve", Out: "EGCTF{in_the_box}"}}, true, "")[0]; !v.OK {
+		t.Errorf("the wrapper the tool printed must pass: %+v", v)
 	}
 }
 

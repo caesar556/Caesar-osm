@@ -326,6 +326,8 @@ func cloneTasks(in []Task) []Task {
 	}
 
 	out := make([]Task, len(in))
-	copy(out, in)
+	for i, t := range in {
+		out[i] = cloneTask(t)
+	}
 	return out
 }

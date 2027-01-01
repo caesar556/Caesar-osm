@@ -79,9 +79,19 @@ func sanitizeStateDTO(dto stateJSON) stateJSON {
 		dto.Hypotheses[i].Statement = secrets.Text(dto.Hypotheses[i].Statement)
 		dto.Hypotheses[i].RequiredProof = secrets.Text(dto.Hypotheses[i].RequiredProof)
 		dto.Hypotheses[i].Reason = secrets.Text(dto.Hypotheses[i].Reason)
+		dto.Hypotheses[i].ProposedTest = secrets.Text(dto.Hypotheses[i].ProposedTest)
+		dto.Hypotheses[i].TestResult = secrets.Text(dto.Hypotheses[i].TestResult)
 		dto.Hypotheses[i].EvidenceIDs = append([]string(nil), dto.Hypotheses[i].EvidenceIDs...)
+		dto.Hypotheses[i].SupportingEvidenceIDs = append([]string(nil), dto.Hypotheses[i].SupportingEvidenceIDs...)
+		dto.Hypotheses[i].ContradictingEvidenceIDs = append([]string(nil), dto.Hypotheses[i].ContradictingEvidenceIDs...)
 		for j := range dto.Hypotheses[i].EvidenceIDs {
 			dto.Hypotheses[i].EvidenceIDs[j] = secrets.Text(dto.Hypotheses[i].EvidenceIDs[j])
+		}
+		for j := range dto.Hypotheses[i].SupportingEvidenceIDs {
+			dto.Hypotheses[i].SupportingEvidenceIDs[j] = secrets.Text(dto.Hypotheses[i].SupportingEvidenceIDs[j])
+		}
+		for j := range dto.Hypotheses[i].ContradictingEvidenceIDs {
+			dto.Hypotheses[i].ContradictingEvidenceIDs[j] = secrets.Text(dto.Hypotheses[i].ContradictingEvidenceIDs[j])
 		}
 	}
 	for i := range dto.Failed {
@@ -90,6 +100,7 @@ func sanitizeStateDTO(dto stateJSON) stateJSON {
 	}
 	for i := range dto.Tasks {
 		dto.Tasks[i].Text = secrets.Text(dto.Tasks[i].Text)
+		dto.Tasks[i].FailureReason = secrets.Text(dto.Tasks[i].FailureReason)
 	}
 	for i := range dto.Coverage {
 		c := &dto.Coverage[i]
@@ -367,12 +378,16 @@ func (s *State) AddExec(tool, input, out string, ran bool, scope string) Exec {
 }
 
 // AddExecForTarget records an execution with its target identity.
+//
+// Input and output stay raw in memory: the evidence gate's provenance checks
+// (a flag literal typed into a command) must see the exact bytes the model sent
+// and the tool returned. Persisted state is redacted separately in
+// sanitizeStateDTO, so nothing secret reaches disk.
 func (s *State) AddExecForTarget(
 	tool, target, input, out string,
 	ran bool,
 	scope string,
 ) Exec {
-	input, out = secrets.Text(input), secrets.Text(out)
 	if s == nil {
 		return Exec{}
 	}

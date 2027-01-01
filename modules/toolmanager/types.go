@@ -29,31 +29,39 @@ const (
 	MethodPip           Method = "pip"
 	MethodPipx          Method = "pipx"
 	MethodGoInstall     Method = "go_install"
-	MethodGitHubRelease Method = "github_release"
+	MethodGitHubRelease  Method = "github_release"
 	MethodOfficialBinary Method = "official_binary"
-	MethodDotnetTool    Method = "dotnet_tool"
+	MethodDotnetTool     Method = "dotnet_tool"
+	MethodGit            Method = "git"
 )
 
 // Entry describes how to detect, install, and verify one tool.
 type Entry struct {
-	Name           string   `json:"name"`
-	Description    string   `json:"description"`
-	DetectCommand  string   `json:"detect_command"`
-	VersionCommand string   `json:"version_command"`
-	MinVersion     string   `json:"min_version,omitempty"`
-	Methods        []Method `json:"methods"`
-	OfficialSource string   `json:"official_source"`
-	VerifyCommand  string   `json:"verify_command"`
+	Name            string   `json:"name"`
+	Description     string   `json:"description"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+	Platforms       []string `json:"platforms,omitempty"`     // GOOS values; empty = any
+	Architectures   []string `json:"architectures,omitempty"` // GOARCH values; empty = any
+	DetectCommand   string   `json:"detect_command"`
+	VersionCommand  string   `json:"version_command"`
+	MinVersion      string   `json:"min_version,omitempty"`
+	Methods         []Method `json:"methods"`
+	OfficialSource  string   `json:"official_source"`
+	VerifyCommand   string   `json:"verify_command"`
+	HealthCommand   string   `json:"health_command,omitempty"`
+	IntegritySHA256 string   `json:"integrity_sha256,omitempty"`
+	RuntimeReqs     []string `json:"runtime_reqs,omitempty"`
+	Limitations     string   `json:"limitations,omitempty"`
 	// Package fields are used by the parameterized installers.
-	AptPackage   string `json:"apt_package,omitempty"`
-	PipPackage   string `json:"pip_package,omitempty"`
-	GoPackage    string `json:"go_package,omitempty"`
-	GitHubRepo   string `json:"github_repo,omitempty"`   // owner/repo
-	BinaryURL    string `json:"binary_url,omitempty"`    // official release URL
-	BinaryName   string `json:"binary_name,omitempty"`
-	DotnetTool   string `json:"dotnet_tool,omitempty"`   // dotnet tool install --tool-path
-	Privileged   bool   `json:"privileged,omitempty"`    // system-wide install requires approval
-	Category     string `json:"category,omitempty"`      // reverse|network|forensics|crypto|pwn|general
+	AptPackage string `json:"apt_package,omitempty"`
+	PipPackage string `json:"pip_package,omitempty"`
+	GoPackage  string `json:"go_package,omitempty"`
+	GitHubRepo string `json:"github_repo,omitempty"` // owner/repo
+	BinaryURL  string `json:"binary_url,omitempty"`  // official release URL
+	BinaryName string `json:"binary_name,omitempty"`
+	DotnetTool string `json:"dotnet_tool,omitempty"` // dotnet tool install --tool-path
+	Privileged bool   `json:"privileged,omitempty"`  // system-wide install requires approval
+	Category   string `json:"category,omitempty"`    // reverse|network|forensics|crypto|pwn|general
 }
 
 // Runner executes an argv command without a shell and returns captured output.
@@ -94,8 +102,9 @@ type Status struct {
 	Command    []string  `json:"command,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 	Verified   bool      `json:"verified"`
-	Cached     bool      `json:"cached,omitempty"`
-	Category   string    `json:"category,omitempty"`
+	Cached       bool      `json:"cached,omitempty"`
+	Category     string    `json:"category,omitempty"`
+	Capabilities []string  `json:"capabilities,omitempty"`
 	// InstallHint carries the exact sudo/root command when a tool cannot be
 	// installed without privileges. It is displayed to the user, never executed.
 	InstallHint string    `json:"install_hint,omitempty"`

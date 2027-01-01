@@ -29,10 +29,29 @@ type Exec struct {
 	Time           time.Time `json:"time"`
 }
 
-// Task is one step of the model's task list.
+// Task is one step of an investigation plan. Legacy tasks may only set Text and Done.
 type Task struct {
 	Text string `json:"text"`
 	Done bool   `json:"done"`
+
+	ID                 string      `json:"id,omitempty"`
+	ParentID           string      `json:"parent_id,omitempty"`
+	InvestigationID    string      `json:"investigation_id,omitempty"`
+	Engine             string      `json:"engine,omitempty"`
+	Capabilities       []string    `json:"capabilities,omitempty"`
+	ScopeRef           string      `json:"scope_ref,omitempty"`
+	Dependencies       []string    `json:"dependencies,omitempty"`
+	Preconditions      []string    `json:"preconditions,omitempty"`
+	ExpectedOutputs    []string    `json:"expected_outputs,omitempty"`
+	CompletionCriteria []string    `json:"completion_criteria,omitempty"`
+	Status             TaskStatus  `json:"status,omitempty"`
+	CreatedAt          time.Time   `json:"created_at,omitempty"`
+	StartedAt          time.Time   `json:"started_at,omitempty"`
+	EndedAt            time.Time   `json:"ended_at,omitempty"`
+	ResultRefs         []string    `json:"result_refs,omitempty"`
+	EvidenceRefs       []string    `json:"evidence_refs,omitempty"`
+	FailureReason      string      `json:"failure_reason,omitempty"`
+	RetryHistory       []TaskRetry `json:"retry_history,omitempty"`
 }
 
 // Failed is a blocked or refused tool attempt.
@@ -43,25 +62,33 @@ type Failed struct {
 
 // HypothesisRecord persists a hypothesis summary in blackboard state without creating package cycles.
 type HypothesisRecord struct {
-	ID              string    `json:"id"`
-	CorrelationID   string    `json:"correlation_id,omitempty"`
-	AssetRef        string    `json:"asset_ref"`
-	ServiceIdentity string    `json:"service_identity,omitempty"`
-	DiscoverySource string    `json:"discovery_source,omitempty"`
-	VulnClass       string    `json:"vuln_class"`
-	Statement       string    `json:"statement"`
-	RequiredProof   string    `json:"required_proof"`
-	Status          string    `json:"status"`
-	Confidence      float64   `json:"confidence,omitempty"`
-	Reason          string    `json:"reason,omitempty"`
-	EvidenceIDs     []string  `json:"evidence_ids,omitempty"`
-	LastChangedAt   time.Time `json:"last_changed_at,omitempty"`
+	ID                       string    `json:"id"`
+	CorrelationID            string    `json:"correlation_id,omitempty"`
+	AssetRef                 string    `json:"asset_ref"`
+	ServiceIdentity          string    `json:"service_identity,omitempty"`
+	DiscoverySource          string    `json:"discovery_source,omitempty"`
+	VulnClass                string    `json:"vuln_class"`
+	Statement                string    `json:"statement"`
+	RequiredProof            string    `json:"required_proof"`
+	Status                   string    `json:"status"`
+	Confidence               float64   `json:"confidence,omitempty"`
+	Reason                   string    `json:"reason,omitempty"`
+	EvidenceIDs              []string  `json:"evidence_ids,omitempty"`
+	SupportingEvidenceIDs    []string  `json:"supporting_evidence_ids,omitempty"`
+	ContradictingEvidenceIDs []string  `json:"contradicting_evidence_ids,omitempty"`
+	ProposedTest             string    `json:"proposed_test,omitempty"`
+	TestResult               string    `json:"test_result,omitempty"`
+	CreatedAt                time.Time `json:"created_at,omitempty"`
+	UpdatedAt                time.Time `json:"updated_at,omitempty"`
+	LastChangedAt            time.Time `json:"last_changed_at,omitempty"`
 }
 
 func cloneHypotheses(in []HypothesisRecord) []HypothesisRecord {
 	out := append([]HypothesisRecord(nil), in...)
 	for i := range out {
 		out[i].EvidenceIDs = append([]string(nil), in[i].EvidenceIDs...)
+		out[i].SupportingEvidenceIDs = append([]string(nil), in[i].SupportingEvidenceIDs...)
+		out[i].ContradictingEvidenceIDs = append([]string(nil), in[i].ContradictingEvidenceIDs...)
 	}
 	return out
 }

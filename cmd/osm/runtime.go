@@ -73,6 +73,7 @@ type App struct {
 	exportPending       bool
 	planMode            bool
 	activeCTF           bool
+	ctfDir              string
 	sessionAllowedTools map[string]bool
 
 	// failureMemory persists structured failure records keyed to the active

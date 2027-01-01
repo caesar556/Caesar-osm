@@ -16,6 +16,7 @@ import (
 	"caesar-osm/modules/audit"
 	"caesar-osm/modules/blackboard"
 	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/events"
 	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/hooks"
 	"caesar-osm/modules/intel"
@@ -89,6 +90,7 @@ type Engine struct {
 	Tools          *tools.Tools
 	State          *blackboard.State
 	Audit          *audit.Log
+	EventSink      events.Sink // optional canonical structured event stream
 	Sup            Supervisor
 	Hooks          hooks.Hooks // the user's scripts around each call
 	Planner        RuntimePlanner
@@ -97,6 +99,7 @@ type Engine struct {
 	ContextBuilder ContextBuilder                                      // 2.0 priority-ordered context builder
 	Intel          *intel.Manager                                      // persistent memory, domain workspaces & local learning
 	Domain         string                                              // active engagement domain for Intel reporting
+	FlagTarget     string                                              // local challenge directory/path: what flag proof must reference
 	OnVerified     func(claim, execInput, execArgs, execOutput string) // optional verified-lesson hook
 	Cfg            Config
 
@@ -636,7 +639,7 @@ func extractTechnicalClaims(answer, exclude string) []string {
 // whether one passed. Non-flag technical claims are also verified via VerifyClaims.
 func (e *Engine) Gate(answer, exclude string) bool {
 	ok := false
-	for _, v := range evidence.VerifyFlags(answer, exclude, e.State.Obs(), e.Cfg.Named) {
+	for _, v := range evidence.VerifyFlags(answer, exclude, e.State.Obs(), e.Cfg.Named, e.flagChallenge()) {
 		if e.Cfg.NoFlagCheck && !flagName.MatchString(v.Claim) {
 			continue
 		}
@@ -652,6 +655,59 @@ func (e *Engine) Gate(answer, exclude string) bool {
 		e.record(v)
 	}
 	return ok
+}
+
+// flagChallenge returns the local challenge location flag proof must reference:
+// the CTF work directory when set, else scope, first asset, or engagement domain.
+func (e *Engine) flagChallenge() string {
+	if e == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(e.FlagTarget); t != "" {
+		return t
+	}
+	if e.State != nil {
+		if sc := strings.TrimSpace(e.State.Scope()); sc != "" {
+			return sc
+		}
+		if a := e.State.Assets(); len(a) > 0 && strings.TrimSpace(a[0]) != "" {
+			return strings.TrimSpace(a[0])
+		}
+	}
+	return strings.TrimSpace(e.Domain)
+}
+
+// flagShaped reports whether a claim is a flag claim.
+func flagShaped(claim string) bool {
+	return len(evidence.Flags(claim)) > 0
+}
+
+// flagClaimCorroborated upholds a flag verdict that lacked reviewer concurrence
+// only when it is independently corroborated: either at least two eligible
+// challenge-derived observations printed the flag, or the proving execution is
+// a direct (non-script) run whose output printed it.
+func (e *Engine) flagClaimCorroborated(v evidence.Verdict) bool {
+	if e == nil || e.State == nil {
+		return false
+	}
+	hits := 0
+	for _, o := range evidence.FlagProofObs(e.State.Obs(), e.flagChallenge()) {
+		if evidence.PrintedPresent(o.Out, v.Claim) {
+			hits++
+		}
+	}
+	if hits == 0 {
+		return false
+	}
+	if hits >= 2 {
+		return true
+	}
+	for _, x := range e.State.Execs() {
+		if x.ID == v.ExecID {
+			return !strings.Contains(strings.ToLower(x.Tool), "script")
+		}
+	}
+	return false
 }
 
 func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
@@ -673,6 +729,15 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 			v.Status = "reviewer_" + decision.Status
 			v.Reason = "reviewer " + decision.Status + ": " + decision.Reason
 		}
+	}
+	// Flag claims fail closed without reviewer concurrence: an unreviewed or
+	// ambiguous reviewer decision must be backed by independent challenge-derived
+	// corroboration before the run may end solved on that flag.
+	if v.OK && v.Source != "evidence_gate+reviewer" && flagShaped(v.Claim) && !e.flagClaimCorroborated(v) {
+		v.OK = false
+		v.Status = "needs_human_review"
+		v.CandidateStatus = "needs_human_review"
+		v.Reason = "flag claim lacks reviewer concurrence and independent challenge-derived corroboration"
 	}
 	if v.CorrelationID == "" {
 		v.CorrelationID = candidateCorrelationID(v.Claim, e.State.Scope())
@@ -724,12 +789,19 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 	if dom := e.intelDomain(); dom != "" {
 		if ws, err := e.Intel.Domain(dom, e.State.Scope()); err == nil {
 			if v.OK && v.ExecID != "" {
+				// Flag literals are never persisted into intel memory: extracted
+				// lessons and memory context would echo an old challenge's flag
+				// into later sessions' prompts. Store the capture kind instead.
+				intelType, intelDesc := v.Claim, fmt.Sprintf("Verified claim %q via execution %s", v.Claim, v.ExecID)
+				if flagShaped(v.Claim) {
+					intelType, intelDesc = "flag-capture", "Verified flag capture via execution "+v.ExecID
+				}
 				_ = ws.AddConfirmedFinding(intel.ConfirmedFinding{
-					VulnerabilityType: v.Claim,
+					VulnerabilityType: intelType,
 					AffectedTarget:    dom,
-					Description:       fmt.Sprintf("Verified claim %q via execution %s", v.Claim, v.ExecID),
+					Description:       intelDesc,
 					ReproductionSteps: []string{fmt.Sprintf("Review execution %s in tool-outputs/", v.ExecID)},
-					EvidenceRefs:      []intel.EvidenceRef{{ExecID: v.ExecID, Summary: v.Claim}},
+					EvidenceRefs:      []intel.EvidenceRef{{ExecID: v.ExecID, Summary: intelType}},
 					Impact:            "Confirmed security finding",
 					Confidence:        "high",
 					ValidationStatus:  "confirmed",

@@ -109,7 +109,7 @@ var (
 	// Local CTF / challenge solving requests: route to the /ctf workflow so
 	// the autonomous investigation runs in the local file sandbox instead of
 	// the conversational chat path.
-	ctfRequestRE   = regexp.MustCompile(`(?i)\b(?:ctf|challenge|flag|r0t4t0r|teaserbutton)\b`)
+	ctfRequestRE   = regexp.MustCompile(`(?i)\b(?:ctf|challenge|flag|crackme|keygen|pwnable)\b`)
 	localFileRefRE = regexp.MustCompile(`(?i)(?:\.exe|\.elf|\.bin|\.apk|\.zip|\.rar|\.tar|\.gz|\.py|\.txt|/home/|/tmp/|\bpath\b|\bfolder\b|\bdirectory\b|\bin\s+this\b|\bthis\s+ctf\b)`)
 
 	questionStartRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:what(?:'s|\s+is|\s+are|\s+does|\s+did)?|who(?:'s|\s+is)?|why(?:'s|\s+is|\s+does|\s+did)?|how(?:'s|\s+do|\s+does|\s+did|\s+can|\s+would|\s+should|\s+to)?|when|where|which|whose|is|are|do|does|did|can|could|would|should|will|tell\s+me|explain|describe|define|compare|summarize|summarise|search\s+(?:the\s+)?web|look\s+up|research|whats)\b`)

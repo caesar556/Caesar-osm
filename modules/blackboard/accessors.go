@@ -77,7 +77,7 @@ func (s *State) SetTasks(tasks []Task) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if slices.Equal(s.tasks, tasks) {
+	if slices.EqualFunc(s.tasks, tasks, tasksEqual) {
 		return
 	}
 
@@ -287,8 +287,8 @@ func (s *State) SetExecExecutionID(id, executionID string) bool {
 }
 
 // SetExecArgs records the exact serialized tool arguments used for an execution.
+// Args stay raw in memory for provenance checks; persisted state redacts them.
 func (s *State) SetExecArgs(id, args string) bool {
-	args = secrets.Text(args)
 	if s == nil {
 		return false
 	}

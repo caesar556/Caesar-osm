@@ -544,7 +544,7 @@ func TestTasksReplaceTheList(t *testing.T) {
 	if _, _, _, err := r.eng.Turn(context.Background(), []model.Msg{{Role: "user", Content: "plan it"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.state.Tasks()) != 1 || r.state.Tasks()[0] != (blackboard.Task{Text: "c"}) {
+	if len(r.state.Tasks()) != 1 || r.state.Tasks()[0].Text != "c" || r.state.Tasks()[0].Done {
 		t.Fatalf("tasks %+v", r.state.Tasks())
 	}
 	msgs := r.fake.reqs[2]["messages"].([]any)

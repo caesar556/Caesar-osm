@@ -80,6 +80,118 @@ func isSelfAuthoredGuess(out string) bool {
 	return false
 }
 
+// flagProofDenyTools lists tools whose output is a prompt, memory, listing or
+// control channel instead of a challenge-derived observation. A flag literal
+// that only shows up there was read from OSM's own text, not derived from the
+// challenge, so it must never substantiate a flag claim.
+var flagProofDenyTools = map[string]bool{
+	"load": true, "tasks": true, "coverage_assess": true, "coverage_seed": true,
+	"delegate": true, "remember": true, "notes": true,
+	"web_search": true, "web_open": true, "web_research": true, "web_intel": true,
+	"os_env": true, "tool_ensure": true, "failure_recover": true,
+}
+
+// lessonMarkers identify observations that replayed OSM's stored lessons or
+// playbooks. Lesson bodies quote past flags, so those outputs are guidance,
+// never proof for a new session's flag claim.
+var lessonMarkers = []string{
+	"/.osm/lessons", "/.osm/skills", "SKILL.md",
+	"learned lessons:", "Active playbook:", `resolved "`,
+}
+
+// scriptExecMarker indicates a script spawns a process; only such a script can
+// drive the challenge artifact itself rather than just print computed text.
+var scriptExecMarker = regexp.MustCompile(`(?i)subprocess|popen|os\.system|os\.exec|execv|spawn|\bsystem\(|\./|bash |sh -c`)
+
+func isScriptTool(tool string) bool {
+	return strings.Contains(strings.ToLower(tool), "script")
+}
+
+func mentionsLessons(blob string) bool {
+	low := strings.ToLower(blob)
+	for _, m := range lessonMarkers {
+		if strings.Contains(low, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// FlagProofObs filters observations down to the ones allowed to substantiate a
+// flag claim. challenge is the local challenge directory/path when known.
+//
+// Rules: outputs from denied prompt/memory tools never count; observations that
+// reference OSM's lesson or playbook stores never count (they quote old flags);
+// script-tool outputs count only when the recorded script both references the
+// challenge location and spawns a process, i.e. it drives the challenge artifact
+// instead of printing a self-authored candidate.
+func FlagProofObs(obs []Obs, challenge string) []Obs {
+	out := make([]Obs, 0, len(obs))
+	for _, o := range obs {
+		if !o.Ran || o.Blocked {
+			continue
+		}
+		if flagProofDenyTools[o.Tool] {
+			continue
+		}
+		if mentionsLessons(o.Input + "\n" + o.Args) {
+			continue
+		}
+		if isScriptTool(o.Tool) {
+			if challenge == "" {
+				continue
+			}
+			if !strings.Contains(o.Args, challenge) && !strings.Contains(o.Input, challenge) {
+				continue
+			}
+			if !scriptExecMarker.MatchString(o.Args) && !scriptExecMarker.MatchString(o.Input) {
+				continue
+			}
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// printedIn is the strict flag matcher: the claim counts only when the output
+// shows the exact printed form — the full claim literal, or another flag literal
+// with the same inner value (so the gate can report the wrapper the tool
+// printed). Bare inner values, renamed inner values and filename-shaped inners
+// no longer pass, so a model-invented wrapper around a decoded value cannot be
+// reported as the flag.
+func printedIn(out, claim string) bool {
+	clean := guessLine.ReplaceAllString(out, "")
+	if strings.Contains(clean, claim) {
+		return true
+	}
+	in := inner(claim)
+	if len(in) < 3 || fileName.MatchString(in) {
+		return false
+	}
+	for _, g := range FlagRE.FindAllString(clean, -1) {
+		if inner(g) == in {
+			return true
+		}
+	}
+	// A brute-force guess line may still carry the exact claim literal when the
+	// wrapper is a real challenge format rather than the FLAG{} placeholder
+	// xorbrute emits for non-primary formats.
+	if i := strings.IndexByte(claim, '{'); i > 0 && !strings.EqualFold(claim[:i], "FLAG") {
+		for _, g := range guessLine.FindAllString(out, -1) {
+			if strings.Contains(g, claim) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PrintedPresent exposes the strict flag matcher for corroboration checks
+// outside the gate itself.
+func PrintedPresent(out, claim string) bool {
+	return printedIn(out, claim)
+}
+
 // SeenIn checks whether a flag appears as a standalone decoded value
 // or in an expected flag representation.
 func SeenIn(out, f string) bool {
@@ -133,42 +245,40 @@ func alone(line, s string) bool {
 		strings.HasSuffix(rest, "->")
 }
 
-// asPrinted restores the flag representation found in tool output.
-func asPrinted(f string, obs []Obs, named bool) string {
-	for _, o := range obs {
-		if named || strings.Contains(o.Out, f) {
-			return f
-		}
+// adoptPrinted rewrites a claim to the flag literal the proof output actually
+// printed (same inner value) when the user did not name the format, so the
+// reported flag carries the challenge's own wrapper rather than the model's.
+func adoptPrinted(f string, obs []Obs, named bool) (claim, given string) {
+	if named {
+		return f, ""
 	}
-
-	tail := f[strings.Index(f, "{"):]
-
+	in := inner(f)
 	for _, o := range obs {
-		for _, l := range strings.Split(o.Out, "\n") {
-			if guessLine.MatchString(l) {
-				continue
-			}
-
-			for _, g := range FlagRE.FindAllString(l, -1) {
-				if strings.HasSuffix(g, tail) {
-					return g
-				}
+		for _, g := range FlagRE.FindAllString(o.Out, -1) {
+			if g != f && inner(g) == in {
+				return g, f
 			}
 		}
 	}
-
-	return f
+	return f, ""
 }
 
 // VerifyFlags verifies every flag found in a model reply.
+//
+// Only challenge-derived observations may substantiate a flag: proof outputs
+// come from FlagProofObs, and the matcher is the strict printedIn, so a claim
+// is accepted only when a tool printed the flag in its real wrapper without the
+// model typing it into that command.
 func VerifyFlags(
 	reply string,
 	exclude string,
 	obs []Obs,
 	named bool,
+	challenge string,
 ) []Verdict {
 
 	var vs []Verdict
+	proof := FlagProofObs(obs, challenge)
 
 	for _, f := range Flags(reply) {
 		if exclude != "" && strings.Contains(exclude, f) {
@@ -179,12 +289,12 @@ func VerifyFlags(
 			continue
 		}
 
-		v := Check(f, obs, SeenIn)
+		v := Check(f, proof, printedIn)
 
 		// A script that prints a candidate labeled as a guess is not proof,
 		// even when the literal is absent from the short display input.
 		if v.OK && v.ExecID != "" {
-			for _, o := range obs {
+			for _, o := range proof {
 				if o.ID == v.ExecID && isSelfAuthoredGuess(o.Out) {
 					v.OK = false
 					v.Reason = "self-authored guess in script output, not a derived flag"
@@ -196,7 +306,7 @@ func VerifyFlags(
 		if !v.OK &&
 			v.Reason == "does not appear in any tool output so far" {
 
-			for _, o := range obs {
+			for _, o := range proof {
 				if strings.Contains(
 					o.Out,
 					f[strings.Index(f, "{"):],
@@ -208,9 +318,9 @@ func VerifyFlags(
 		}
 
 		if v.OK {
-			if p := asPrinted(f, obs, named); p != f {
+			if p, g := adoptPrinted(f, proof, named); p != f {
 				v.Claim = p
-				v.Given = f
+				v.Given = g
 			}
 		}
 
@@ -224,9 +334,18 @@ func VerifyFlags(
 // self-authored. Used both by the Evidence Gate and by lesson saving so a
 // guessed flag is never promoted to a verified lesson.
 func VerifiedFlagProvenance(claim, execInput, execArgs, execOutput string) bool {
+	// An execution that replayed lesson/playbook text derived nothing new.
+	if mentionsLessons(execInput + "\n" + execArgs + "\n" + execOutput) {
+		return false
+	}
 	for _, f := range Flags(claim) {
-		v := Check(f, []Obs{{Ran: true, ID: "check", Input: execInput, Args: execArgs, Out: execOutput}}, SeenIn)
-		if v.OK && !isSelfAuthoredGuess(execOutput) {
+		if !printedIn(execOutput, f) {
+			continue
+		}
+		if strings.Contains(execInput+execArgs, f) {
+			continue
+		}
+		if !isSelfAuthoredGuess(execOutput) {
 			return true
 		}
 	}

@@ -31,26 +31,10 @@ func (v *Verdict) NormalizeLegacy() {
 	}
 }
 
-// isExploitationOutput returns true when a claim is a system path, CVE
-// identifier, or OS-level string that naturally appears in both a shell
-// command and its output (e.g. "cat /etc/passwd" and the passwd content).
-// For these the "typed" rejection is too strict: the output is what the
-// tool returned, not something the model invented.
+// isExploitationOutput delegates to PolicyForClaim so claim-type-specific
+// verification rules live in policy.go.
 func isExploitationOutput(claim string) bool {
-	lower := strings.ToLower(strings.TrimSpace(claim))
-	// File-system paths that appear in commands and their output verbatim.
-	// Also accept the slash-less form extracted by the loop's technical claim
-	// regex (e.g. "etc/passwd" from "cat /etc/passwd").
-	for _, path := range []string{"/etc/", "/root/", "/home/", "/var/", "/usr/", "/bin/", "/proc/", "etc/passwd", "etc/shadow"} {
-		if strings.Contains(lower, path) {
-			return true
-		}
-	}
-	// CVE identifiers: CVE-YYYY-NNNN
-	if len(lower) > 8 && strings.HasPrefix(lower, "cve-") {
-		return true
-	}
-	return false
+	return PolicyForClaim(claim).AllowInputEcho
 }
 
 // Check accepts a claim only if an observation's output matches it

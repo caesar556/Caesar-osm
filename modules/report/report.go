@@ -96,6 +96,19 @@ const ownerCheck = "On the server, compare the object's owner with the logged-in
 
 var kinds = []kind{
 	{
+		id: "flag-capture", cwe: "CWE-200", score: "7.5", vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+		re:             regexp.MustCompile(`(?i)^(?P<prefix>[A-Za-z0-9_]{1,20})\{(?P<value>[^\s{}]{3,100})\}$`),
+		requiredFields: []string{"prefix", "value"},
+		title:          "CTF flag captured: $prefix{$value}",
+		impact:         "The challenge's secret flag was recovered and verified against challenge-derived tool output.",
+		fix:            "Not applicable for a CTF engagement; the capture documents the challenge's secret.",
+		steps: []string{
+			"Analyze the challenge artifacts with the local toolchain.",
+			"Derive or capture the flag through a challenge-driven execution.",
+			"The evidence gate verified the printed flag literal against recorded tool output.",
+		},
+	},
+	{
 		id: "rce", cwe: "CWE-78", score: "9.8", vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
 		re:             regexp.MustCompile(`(?i)\b(?P<vuln>vsftpd\s*2\.3\.4\s*backdoor|remote\s*code\s*execution|rce|command\s*injection|os\s*command\s*injection|distcc|samba[^\n]*?usermap|unrealircd[^\n]*?backdoor)\b`),
 		requiredFields: []string{"vuln"},
@@ -370,6 +383,10 @@ func FromClaims(claims []evidence.Claim, obs []evidence.Obs) ([]Finding, []evide
 }
 
 func findingScope(k kind, val map[string]string) (where, target string) {
+	// Captured flags group per exact flag literal so each flag stays its own row.
+	if val["prefix"] != "" && val["value"] != "" {
+		return val["prefix"] + "{" + val["value"] + "}", ""
+	}
 	if val["url"] != "" {
 		return val["method"] + " " + shape(val["url"]), val["url"]
 	}
@@ -405,6 +422,8 @@ func addFinding(out *[]Finding, k kind, val map[string]string, claimText, execID
 		"$field", val["field"],
 		"$port", val["port"],
 		"$vuln", val["vuln"],
+		"$prefix", val["prefix"],
+		"$value", val["value"],
 		"$request", request(val, e.Input),
 	)
 	urls := []string{}

@@ -23,12 +23,14 @@ func NewRegistry() *Registry {
 	return r
 }
 
-// Add registers or replaces an entry.
+// Add registers or replaces an entry, populating default capability tags
+// when none were explicitly specified.
 func (r *Registry) Add(e Entry) {
 	if e.Name == "" {
 		return
 	}
 	e.Name = strings.ToLower(strings.TrimSpace(e.Name))
+	applyDefaultCapabilities(&e)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.entries[e.Name] = e

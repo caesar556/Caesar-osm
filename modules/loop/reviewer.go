@@ -250,6 +250,7 @@ func (e *Engine) ReviewClaim(
 }
 
 func (e *Engine) logReviewAudit(claim string, dec ReviewDecision) {
+	e.emitReviewEvent(claim, dec)
 	_ = e.auditWrite("reviewer_verdict", map[string]any{
 		"claim":            claim,
 		"correlation_id":   dec.CorrelationID,

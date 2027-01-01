@@ -465,7 +465,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		}
 		if len(calls) == 0 {
 			var bad []evidence.Verdict
-			for _, v := range evidence.VerifyFlags(m.Content, "", st.Obs(), e.Cfg.Named) {
+			for _, v := range evidence.VerifyFlags(m.Content, "", st.Obs(), e.Cfg.Named, e.flagChallenge()) {
 				if !v.OK && !e.Cfg.NoFlagCheck && !strings.Contains(st.Task(), v.Claim) {
 					bad = append(bad, v)
 				}
