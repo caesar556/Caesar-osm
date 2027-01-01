@@ -1,6 +1,9 @@
 package loop
 
-import "caesar-osm/modules/events"
+import (
+	"caesar-osm/modules/events"
+	"caesar-osm/modules/plan"
+)
 
 // emitCanonical publishes a normalized canonical event when EventSink is configured.
 func (e *Engine) emitCanonical(ev events.Event) {
@@ -51,4 +54,19 @@ func (e *Engine) EmitReplanEvent(trigger, reason string, version int) {
 			"version": version,
 		},
 	})
+}
+
+// RevisePlan updates p with new steps, optionally persists plan.json, and emits
+// the canonical replan event.
+func (e *Engine) RevisePlan(p *plan.Plan, trigger, reason string, steps []plan.Step, path string) error {
+	if err := p.Revise(trigger, reason, steps); err != nil {
+		return err
+	}
+	if path != "" {
+		if err := p.Save(path); err != nil {
+			return err
+		}
+	}
+	e.EmitReplanEvent(trigger, reason, p.Version)
+	return nil
 }

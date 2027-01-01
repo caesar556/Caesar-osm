@@ -3,6 +3,7 @@ package scope
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -41,15 +42,59 @@ type Snapshot struct {
 // outbound execution goes through Start (checked and registered under the read
 // lock, then started), and Update cancels everything still registered.
 type Policy struct {
-	mu        sync.RWMutex
-	scope     Scope
-	source    Source
-	version   uint64
-	updatedAt time.Time
+	mu         sync.RWMutex
+	scope      Scope
+	source     Source
+	version    uint64
+	updatedAt  time.Time
+	localPaths []string
 
 	opsMu  sync.Mutex // guards ops/nextID; taken only briefly, never while holding mu for a whole operation
 	ops    map[uint64]context.CancelFunc
 	nextID uint64
+}
+
+// AllowLocalPaths explicitly allowlists absolute local filesystem paths or
+// directory prefixes (for example, local binaries under verification). Empty
+// or relative paths are ignored so the policy stays fail-closed.
+func (p *Policy) AllowLocalPaths(paths ...string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, raw := range paths {
+		s := strings.TrimSpace(raw)
+		if s == "" || !filepath.IsAbs(s) {
+			continue
+		}
+		clean := filepath.Clean(s)
+		p.localPaths = append(p.localPaths, clean)
+	}
+}
+
+func (p *Policy) allowsLocalPath(target string) bool {
+	if !filepath.IsAbs(target) {
+		return false
+	}
+	clean := filepath.Clean(target)
+	p.mu.RLock()
+	allowed := append([]string(nil), p.localPaths...)
+	p.mu.RUnlock()
+	for _, root := range allowed {
+		if clean == root {
+			return true
+		}
+		sep := string(filepath.Separator)
+		prefix := root
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
+		}
+		if strings.HasPrefix(clean, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewPolicy creates a policy from an already-parsed scope.
@@ -193,6 +238,9 @@ func (p *Policy) Begin(ctx context.Context, check func(Scope) error) (opCtx cont
 func (p *Policy) Allows(target string) Decision {
 	if p == nil {
 		return Decision{Allowed: false, Target: target, Reason: "no scope policy"}
+	}
+	if p.allowsLocalPath(target) {
+		return Decision{Allowed: true, Target: target, Reason: "explicitly allowlisted local path"}
 	}
 	p.mu.RLock()
 	sc := p.scope

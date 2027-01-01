@@ -10,7 +10,7 @@ import (
 var defaultCapabilities = map[string][]string{
 	// profiling & inspection
 	"file":    {"file-profiling", "binary-inspection"},
-	"strings": {"file-profiling", "binary-inspection", "static-binary-analysis"},
+	"strings": {"file-profiling", "binary-inspection", "static-binary-analysis", "string-extraction"},
 	"readelf": {"elf-inspection", "binary-inspection", "static-binary-analysis"},
 	"objdump": {"elf-inspection", "pe-inspection", "disassembly", "static-binary-analysis"},
 	"nm":      {"elf-inspection", "symbol-inspection", "static-binary-analysis"},
@@ -31,7 +31,7 @@ var defaultCapabilities = map[string][]string{
 	"angr":     {"symbolic-execution", "static-binary-analysis"},
 	"capstone": {"disassembly"},
 	"unicorn":  {"emulation"},
-	"upx":      {"unpacking"},
+	"upx":      {"unpacking", "upx-unpacking"},
 
 	// dynamic analysis & exploitation
 	"gdb":           {"dynamic-debugging", "linux-debugging", "binary-exploitation"},

@@ -206,3 +206,23 @@ func TestPolicyConcurrentStartAndUpdate(t *testing.T) {
 		t.Error("final scope does not classify the old target out")
 	}
 }
+
+func TestPolicyAllowLocalPaths(t *testing.T) {
+	p := loopback(t)
+	if dec := p.Allows("/tmp/lab/crackme"); dec.Allowed {
+		t.Fatalf("expected unallowlisted local path to fail closed: %+v", dec)
+	}
+	p.AllowLocalPaths("/tmp/lab", "relative/ignored")
+	if dec := p.Allows("/tmp/lab"); !dec.Allowed {
+		t.Fatalf("expected exact allowlisted path to pass: %+v", dec)
+	}
+	if dec := p.Allows("/tmp/lab/sub/crackme"); !dec.Allowed {
+		t.Fatalf("expected subpath under allowlisted dir to pass: %+v", dec)
+	}
+	if dec := p.Allows("/tmp/lab2/crackme"); dec.Allowed {
+		t.Fatalf("expected sibling prefix to be denied: %+v", dec)
+	}
+	if dec := p.Allows("relative/ignored"); dec.Allowed {
+		t.Fatalf("expected relative path to be ignored: %+v", dec)
+	}
+}

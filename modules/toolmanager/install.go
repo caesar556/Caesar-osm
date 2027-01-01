@@ -121,8 +121,9 @@ var methodPriority = map[Method]int{
 	MethodDotnetTool:     3,
 	MethodOfficialBinary: 4,
 	MethodGitHubRelease:  5,
-	MethodPip:            6,
-	MethodApt:            7,
+	MethodGit:            6,
+	MethodPip:            7,
+	MethodApt:            8,
 }
 
 // PrivilegedInstallCommand returns the exact sudo command a user can run when
@@ -258,6 +259,12 @@ func buildCommand(e Entry, m Method) (argv []string, isolated, privileged bool, 
 		// --tool-path stays inside the session work directory (writable in the jail),
 		// avoiding a hidden host ~/.dotnet/tools path.
 		return []string{"dotnet", "tool", "install", e.DotnetTool, "--tool-path", ".osm-tools"}, true, false, nil
+	case MethodGit:
+		if !validRepo(e.GitHubRepo) || !validToken(e.Name) {
+			return nil, false, false, fmt.Errorf("missing git repository metadata for %s", e.Name)
+		}
+		url := "https://github.com/" + e.GitHubRepo + ".git"
+		return []string{"git", "clone", "--depth", "1", url, ".osm-tools/" + e.Name}, true, false, nil
 	default:
 		return nil, false, false, fmt.Errorf("unsupported method: %s", m)
 	}

@@ -51,7 +51,7 @@ func (m *Manager) Resolve(ctx context.Context, capability string) Status {
 		}
 		st := m.Inspect(ctx, e.Name)
 		st.Capabilities = append([]string(nil), e.Capabilities...)
-		if st.State == StateAvailable {
+		if st.State == StateAvailable && st.Compatible {
 			return st
 		}
 		if firstIssue.Tool == "" {

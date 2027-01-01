@@ -5,6 +5,7 @@ import (
 	"caesar-osm/modules/caido"
 	"caesar-osm/modules/config"
 	"caesar-osm/modules/coverage"
+	"caesar-osm/modules/events"
 	"caesar-osm/modules/evidence"
 	"caesar-osm/modules/execution"
 	"caesar-osm/modules/exploitation"
@@ -301,6 +302,12 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		st.SetCoverage(cov.Cells())
 	}
 	g.LoadSnapshot(st.Graph())
+	var canonicalSink events.Sink
+	if dir != "" {
+		if sink, err := events.NewJSONLSink(filepath.Join(dir, "events.jsonl")); err == nil {
+			canonicalSink = sink
+		}
+	}
 	eng := &loop.Engine{
 		Model:          execCli,
 		Gateway:        gw,
@@ -309,6 +316,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		Tools:          t,
 		State:          st,
 		Audit:          al,
+		EventSink:      canonicalSink,
 		Hooks:          a.cfg.Hooks,
 		Intel:          a.intelMgr,
 		Domain:         domain,

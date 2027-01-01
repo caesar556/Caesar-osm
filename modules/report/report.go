@@ -54,8 +54,12 @@ type Report struct {
 	AttackSurface       AttackSurfaceSummary `json:"attack_surface"`
 	Findings            []Finding            `json:"findings"`
 	ExploitationResults []ExploitationResult `json:"exploitation_results,omitempty"`
-	Limitations         string               `json:"limitations"` // required section
-	ResearchRefs        []ResearchRecord     `json:"research_refs,omitempty"`
+	Limitations            string                 `json:"limitations"` // required section
+	ResearchRefs           []ResearchRecord       `json:"research_refs,omitempty"`
+	UnverifiedObservations []string               `json:"unverified_observations,omitempty"`
+	UnresolvedHypotheses   []UnresolvedHypothesis `json:"unresolved_hypotheses,omitempty"`
+	Timeline               []TimelineEntry        `json:"timeline,omitempty"`
+	Environment            *EnvironmentInfo       `json:"environment,omitempty"`
 }
 
 // ExploitationResult records one independently executed path for an evidence-gated finding.
@@ -79,8 +83,12 @@ type ReportOptions struct {
 	Endpoints           int
 	Limitations         []string
 	ResearchRefs        []ResearchRecord
-	ReviewerStatus      map[string]string // keyed by Proof ExecID or Claim
-	ExploitationResults []ExploitationResult
+	ReviewerStatus         map[string]string // keyed by Proof ExecID or Claim
+	ExploitationResults    []ExploitationResult
+	UnverifiedObservations []string
+	UnresolvedHypotheses   []UnresolvedHypothesis
+	Timeline               []TimelineEntry
+	Environment            *EnvironmentInfo
 }
 
 type kind struct {
@@ -548,9 +556,13 @@ func BuildReport(st *blackboard.State, opts ReportOptions) Report {
 			Findings:  len(fs),
 		},
 		Findings:            fs,
-		ExploitationResults: slices.Clone(opts.ExploitationResults),
-		Limitations:         limitationsText,
-		ResearchRefs:        slices.Clone(opts.ResearchRefs),
+		ExploitationResults:    slices.Clone(opts.ExploitationResults),
+		Limitations:            limitationsText,
+		ResearchRefs:           slices.Clone(opts.ResearchRefs),
+		UnverifiedObservations: slices.Clone(opts.UnverifiedObservations),
+		UnresolvedHypotheses:   slices.Clone(opts.UnresolvedHypotheses),
+		Timeline:               slices.Clone(opts.Timeline),
+		Environment:            opts.Environment,
 	}
 }
 
@@ -648,7 +660,14 @@ func WriteReport(file string, rep Report, version string) ([]byte, error) {
 		}
 	}
 	fmt.Fprintf(&b, "## Limitations\n\n%s\n", rep.Limitations)
-	if len(rep.ResearchRefs) > 0 {
+	if len(rep.UnverifiedObservations) > 0 || len(rep.UnresolvedHypotheses) > 0 || len(rep.Timeline) > 0 || rep.Environment != nil {
+		var env EnvironmentInfo
+		if rep.Environment != nil {
+			env = *rep.Environment
+		}
+		b.WriteString("\n")
+		b.WriteString(RenderAppendixMarkdown(rep.UnverifiedObservations, rep.UnresolvedHypotheses, rep.Timeline, env, rep.ResearchRefs))
+	} else if len(rep.ResearchRefs) > 0 {
 		b.WriteString("\n## Research References\n\n")
 		for _, r := range rep.ResearchRefs {
 			fmt.Fprintf(&b, "- **%s** (%s, conf=%.2f)", r.Title, r.Status, r.Confidence)

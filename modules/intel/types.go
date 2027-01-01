@@ -66,25 +66,41 @@ const (
 	PolarityAvoid   Polarity = "avoid"
 )
 
+// LessonProvenance captures full failure-lesson metadata so lessons can be
+// persisted safely and retrieved strictly as contextual suggestions (never
+// auto-executed instructions).
+type LessonProvenance struct {
+	Description         string   `json:"description"`
+	Context             string   `json:"context,omitempty"`
+	TaskType            string   `json:"task_type,omitempty"`
+	RootCause           string   `json:"root_cause,omitempty"`
+	AttemptedApproaches []string `json:"attempted_approaches,omitempty"`
+	CorrectiveTechnique string   `json:"corrective_technique,omitempty"`
+	VerificationStatus  string   `json:"verification_status,omitempty"`
+	Source              string   `json:"source,omitempty"`
+	Confidence          float64  `json:"confidence,omitempty"`
+}
+
 // MemoryEntry is a single persistent knowledge item stored in MEMORY.md / memory.json.
 type MemoryEntry struct {
-	ID             string        `json:"id"`
-	Section        MemorySection `json:"section"`
-	Source         MemorySource  `json:"source"`
-	TopicKey       string        `json:"topic_key"`
-	Polarity       Polarity      `json:"polarity,omitempty"`
-	Title          string        `json:"title"`
-	Content        string        `json:"content"`
-	Tags           []string      `json:"tags,omitempty"`
-	Domain         string        `json:"domain,omitempty"`
-	Technologies   []string      `json:"technologies,omitempty"`
-	Tools          []string      `json:"tools,omitempty"`
-	EvidenceRef    string        `json:"evidence_ref,omitempty"`
-	Temporary      bool          `json:"temporary,omitempty"`
-	Reinforcements int           `json:"reinforcements"`
-	SupersededBy   string        `json:"superseded_by,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
+	ID             string            `json:"id"`
+	Section        MemorySection     `json:"section"`
+	Source         MemorySource      `json:"source"`
+	TopicKey       string            `json:"topic_key"`
+	Polarity       Polarity          `json:"polarity,omitempty"`
+	Title          string            `json:"title"`
+	Content        string            `json:"content"`
+	Tags           []string          `json:"tags,omitempty"`
+	Domain         string            `json:"domain,omitempty"`
+	Technologies   []string          `json:"technologies,omitempty"`
+	Tools          []string          `json:"tools,omitempty"`
+	EvidenceRef    string            `json:"evidence_ref,omitempty"`
+	Lesson         *LessonProvenance `json:"lesson,omitempty"`
+	Temporary      bool              `json:"temporary,omitempty"`
+	Reinforcements int               `json:"reinforcements"`
+	SupersededBy   string            `json:"superseded_by,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 // MemoryQuery specifies context for retrieving relevant memory and lessons.

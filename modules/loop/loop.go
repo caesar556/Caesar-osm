@@ -272,10 +272,13 @@ func (e *Engine) auditWatch(ctx context.Context) (context.Context, context.Cance
 }
 
 func (e *Engine) emit(ev Event) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
 	if e.Cfg.Log != nil {
-		e.logMu.Lock()
-		defer e.logMu.Unlock()
 		e.Cfg.Log(ev)
+	}
+	if e.EventSink != nil {
+		e.EventSink.Emit(ToCanonicalEvent("", "", ev))
 	}
 }
 

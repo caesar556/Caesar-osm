@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"caesar-osm/modules/intel"
 )
 
 // FailureCategory classifies why a tool call failed, so the agent can choose
@@ -90,6 +92,47 @@ func (m *FailureMemory) Record(tool, args, errorOutput string) {
 		m.records[key] = r
 		m.order = append(m.order, key)
 	}
+}
+
+// PersistToMemory exports recorded failure lessons into store with full
+// LessonProvenance metadata. Returned lessons remain contextual suggestions.
+func (m *FailureMemory) PersistToMemory(store *intel.MemoryStore, topicPrefix string) int {
+	if m == nil || store == nil {
+		return 0
+	}
+	prefix := strings.TrimSpace(topicPrefix)
+	if prefix == "" {
+		prefix = "failure"
+	}
+	m.mu.Lock()
+	snapshot := make([]FailureRecord, 0, len(m.order))
+	for _, k := range m.order {
+		if r, ok := m.records[k]; ok {
+			snapshot = append(snapshot, *r)
+		}
+	}
+	m.mu.Unlock()
+
+	saved := 0
+	for _, r := range snapshot {
+		topicKey := fmt.Sprintf("%s:%s:%s", prefix, r.Tool, strings.ToLower(string(r.Category)))
+		title := fmt.Sprintf("%s %s (%dx)", r.Tool, r.Category, r.Count)
+		err := store.RecordLesson(topicKey, title, intel.LessonProvenance{
+			Description:         r.ErrorSnip,
+			Context:             r.Conditions,
+			TaskType:            r.Tool,
+			RootCause:           string(r.Category),
+			AttemptedApproaches: []string{r.ArgsDigest},
+			CorrectiveTechnique: r.Learned,
+			VerificationStatus:  "observed",
+			Source:              "failure_memory",
+			Confidence:          0.6,
+		})
+		if err == nil {
+			saved++
+		}
+	}
+	return saved
 }
 
 // Lookup returns the failure record for this tool+args combination, nil if none.

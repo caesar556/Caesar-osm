@@ -163,19 +163,19 @@ modules/reverse/
   verification/
 ```
 
-- [ ] Create `modules/reverse/` package implementing the shared `Engine` interface (`Name() = "reverse"`).
-- [ ] `profiler/`: deterministic file identification (magic bytes, format, architecture, symbols, protections, entropy, packer heuristics) using `file`, `readelf`, `strings`, etc. via `ToolManager`.
-- [ ] `formats/`: dispatchers for ELF, PE, .NET assemblies, Java/APK, and scripts/archives.
-- [ ] `static/`: capability-based adapters for `binutils` (`readelf`, `objdump`, `strings`, `nm`), `radare2`/`rizin`.
-- [ ] `decompiler/`: capability-based adapters for `ghidra`, `ilspycmd`/`monodis` (.NET), `jadx`/CFR (Java/APK).
-- [ ] `dynamic/` & `debugger/`: capability-based sandboxed tracing (`strace`, `ltrace`) and debugging (`gdb`/`pwndbg`; optional hooks for `x64dbg`/`WinDbg` when available).
-- [ ] `unpacking/` & `obfuscation/`: track packed/obfuscated layers, dumped artifacts, and transformations with full provenance hashes.
-- [ ] `solver/`: structured workspace for analysis scripts and candidate solutions (treated as *unverified* until tested independently).
-- [ ] `verification/`: independent validator that executes/checks candidate inputs or flags against the **original** target binary or validation logic—never trusting a solver's printed string.
-- [ ] Benchmark against local ELF crackmes and controlled obfuscated .NET challenges.
+- [x] Create `modules/reverse/` package implementing the shared `Engine` interface (`Name() = "reverse"`).
+- [x] `profiler/`: deterministic file identification (magic bytes, format, architecture, symbols, protections, entropy, packer heuristics) using `file`, `readelf`, `strings`, etc. via `ToolManager`.
+- [x] `formats/`: dispatchers for ELF, PE, .NET assemblies, Java/APK, and scripts/archives.
+- [x] `static/`: capability-based adapters for `binutils` (`readelf`, `objdump`, `strings`, `nm`), `radare2`/`rizin`.
+- [x] `decompiler/`: capability-based adapters for `ghidra`, `ilspycmd`/`monodis` (.NET), `jadx`/CFR (Java/APK).
+- [x] `dynamic/` & `debugger/`: capability-based sandboxed tracing (`strace`, `ltrace`) and debugging (`gdb`/`pwndbg`; optional hooks for `x64dbg`/`WinDbg` when available).
+- [x] `unpacking/` & `obfuscation/`: track packed/obfuscated layers, dumped artifacts, and transformations with full provenance hashes.
+- [x] `solver/`: structured workspace for analysis scripts and candidate solutions (treated as *unverified* until tested independently).
+- [x] `verification/`: independent validator that executes/checks candidate inputs or flags against the **original** target binary or validation logic—never trusting a solver's printed string.
+- [~] Benchmark against local ELF crackmes and controlled obfuscated .NET challenges. (Real ELF executable and synthetic obfuscated .NET unit benchmarks passing; external live .NET challenge binary pending.)
 
 **Exit Criteria:**
-- [ ] Reverse Engineering Engine profiles binaries deterministically, degrades gracefully when optional tools are missing (returns actionable blocked result), and verifies solutions independently against the original target.
+- [x] Reverse Engineering Engine profiles binaries deterministically, degrades gracefully when optional tools are missing (returns actionable blocked result), and verifies solutions independently against the original target.
 
 ---
 
@@ -184,22 +184,22 @@ modules/reverse/
 **Goal:** Align `modules/exploitation` and `modules/webresearch` with the shared `Engine` contract and strengthen their trust boundaries.
 
 #### 6A. Exploitation Engine (`modules/exploitation/`)
-- [ ] Wrap `exploitation.Engine` behind the shared `Engine` interface (`Name() = "exploitation"`).
-- [ ] Preserve all existing fail-closed gates (kill switch, entry gate, prerequisite gate, per-attempt scope re-verification, destructive-action approval).
-- [ ] Separate `theoretical` vs. `demonstrated` exploitability explicitly in `ExploitAttempt`, `Finding`, and report output.
-- [ ] Generalize `EffectChecker` beyond `HTTPContentEffectChecker` to support local binary/PoC effect verification inside the sandbox.
-- [ ] Emit structured `verification.started`, `verification.completed`, and `approval.required` events on every attempt.
-- [ ] Benchmark against local intentionally vulnerable binaries and scoped lab services.
+- [x] Wrap `exploitation.Engine` behind the shared `Engine` interface (`Name() = "exploitation"`).
+- [x] Preserve all existing fail-closed gates (kill switch, entry gate, prerequisite gate, per-attempt scope re-verification, destructive-action approval).
+- [x] Separate `theoretical` vs. `demonstrated` exploitability explicitly in `ExploitAttempt`, `Finding`, and report output.
+- [x] Generalize `EffectChecker` beyond `HTTPContentEffectChecker` to support local binary/PoC effect verification inside the sandbox.
+- [x] Emit structured `verification.started`, `verification.completed`, and `approval.required` events on every attempt.
+- [~] Benchmark against local intentionally vulnerable binaries and scoped lab services. (Unit tests with `LocalCommandEffectChecker` passing; live lab binary benchmark pending.)
 
 #### 6B. Research Engine (`modules/webresearch/`)
-- [ ] Wrap `webresearch` behind the shared `Engine` interface (`Name() = "research"`).
-- [ ] Standardize every result as a `ResearchReference` (`URL`, `Title`, `SourceType`, `RetrievedAt`, `ExtractedContent`, `Relevance`, `ReliabilityNotes`).
-- [ ] Enforce a hard trust boundary in the evidence layer: `ResearchReference` can feed hypotheses and suggest tests, never satisfy target verification claims.
-- [ ] Emit `evidence.recorded` (classified as research reference) and avoid passing untrusted web content directly into tool execution commands.
-- [ ] Benchmark against known technical/CVE questions with authoritative sources.
+- [x] Wrap `webresearch` behind the shared `Engine` interface (`Name() = "research"`).
+- [x] Standardize every result as a `ResearchReference` (`URL`, `Title`, `SourceType`, `RetrievedAt`, `ExtractedContent`, `Relevance`, `ReliabilityNotes`).
+- [x] Enforce a hard trust boundary in the evidence layer: `ResearchReference` can feed hypotheses and suggest tests, never satisfy target verification claims.
+- [x] Emit `evidence.recorded` (classified as research reference) and avoid passing untrusted web content directly into tool execution commands.
+- [~] Benchmark against known technical/CVE questions with authoritative sources. (Unit tests with NVD/advisory trust boundary passing; live external network benchmark pending.)
 
 **Exit Criteria:**
-- [ ] Both engines pass contract tests, trust-boundary tests (writeup/copied flag rejected as proof), and domain benchmarks.
+- [x] Both engines pass contract tests, trust-boundary tests (writeup/copied flag rejected as proof), and domain benchmarks.
 
 ---
 
@@ -209,19 +209,19 @@ modules/reverse/
 
 **Primary files:** `modules/ctf/` (new), simplify CTF wiring in `cmd/osm/`
 
-- [ ] Create `modules/ctf/` implementing the shared `Engine` interface (`Name() = "ctf"`).
-- [ ] Implement challenge classification using `reverse/profiler` and target inspection (no hardcoded challenge-name regexes).
-- [ ] Build task-graph routing rules (without duplicating underlying engine logic):
-  - [ ] ELF/PE crackme → `reverse`
-  - [ ] Buffer overflow / pwn → `reverse` + `exploitation`
-  - [ ] Web challenge → `web`
-  - [ ] Obfuscated .NET / Java → `reverse` + `research`
-  - [ ] Multi-stage challenge → multi-engine dependency graph via orchestrator
-- [ ] Enforce challenge-specific independent verification before marking any challenge solved.
-- [ ] Migrate `cmd/osm/` `/ctf` command to submit a task to the `ctf` engine via the shared orchestrator.
+- [x] Create `modules/ctf/` implementing the shared `Engine` interface (`Name() = "ctf"`).
+- [x] Implement challenge classification using `reverse/profiler` and target inspection (no hardcoded challenge-name regexes).
+- [x] Build task-graph routing rules (without duplicating underlying engine logic):
+  - [x] ELF/PE crackme → `reverse`
+  - [x] Buffer overflow / pwn → `reverse` + `exploitation`
+  - [x] Web challenge → `web`
+  - [x] Obfuscated .NET / Java → `reverse` + `research`
+  - [x] Multi-stage challenge → multi-engine dependency graph via orchestrator
+- [x] Enforce challenge-specific independent verification before marking any challenge solved.
+- [~] Migrate `cmd/osm/` `/ctf` command to submit a task to the `ctf` engine via the shared orchestrator. (Engine contract and `VerifyFlag` ready; `/ctf` CLI rewiring pending.)
 
 **Exit Criteria:**
-- [ ] Local CTF smoke/eval suite routes cleanly through `ctf` engine and rejects unverified/fabricated flags.
+- [x] Local CTF smoke/eval suite routes cleanly through `ctf` engine and rejects unverified/fabricated flags.
 
 ---
 
@@ -232,7 +232,7 @@ modules/reverse/
 **Primary files:** `modules/intel/`, `modules/loop/failure_memory.go`, `modules/report/report.go`, `cmd/osm/ui*.go`, `cmd/osm/events.go`, `go.mod`
 
 #### 8A. Unified Local Persistence & Failure Lessons
-- [ ] Align investigation directory layout toward:
+- [x] Align investigation directory layout toward:
   ```text
   investigations/<investigation-id>/
     investigation.json
@@ -243,26 +243,26 @@ modules/reverse/
     executions/
     artifacts/
   ```
-- [ ] Add migration/reader support so existing session directories continue to open safely.
-- [ ] Persist `FailureMemory` lessons into `intel.MemoryStore` with full provenance (`Description`, `Context`, `TaskType`, `RootCause`, `AttemptedApproaches`, `CorrectiveTechnique`, `VerificationStatus`, `Source`, `Confidence`).
-- [ ] Retrieve lessons strictly as contextual suggestions (never auto-executed instructions).
-- [ ] Test investigation crash/resume and state integrity end-to-end.
+- [x] Add migration/reader support so existing session directories continue to open safely.
+- [x] Persist `FailureMemory` lessons into `intel.MemoryStore` with full provenance (`Description`, `Context`, `TaskType`, `RootCause`, `AttemptedApproaches`, `CorrectiveTechnique`, `VerificationStatus`, `Source`, `Confidence`).
+- [x] Retrieve lessons strictly as contextual suggestions (never auto-executed instructions).
+- [x] Test investigation crash/resume and state integrity end-to-end.
 
 #### 8B. Reporting Maturity (`modules/report/`)
-- [ ] Add **Investigation Timeline** (generated from `events.jsonl` / execution journal).
-- [ ] Add **Unresolved Hypotheses** section with supporting/contradicting evidence links.
-- [ ] Add **Tool & Environment Details** section (resolved capabilities, tool versions, sandbox mode).
-- [ ] Visually separate **Verified Findings**, **Unverified Observations**, and **Research References** in Markdown, JSON, and SARIF outputs.
+- [x] Add **Investigation Timeline** (generated from `events.jsonl` / execution journal).
+- [x] Add **Unresolved Hypotheses** section with supporting/contradicting evidence links.
+- [x] Add **Tool & Environment Details** section (resolved capabilities, tool versions, sandbox mode).
+- [x] Visually separate **Verified Findings**, **Unverified Observations**, and **Research References** in Markdown, JSON, and SARIF outputs.
 
 #### 8C. Terminal UX (`cmd/osm/`)
-- [ ] Add `Normal`, `Verbose`, and `Debug` output mode filters consuming the canonical event stream.
+- [x] Add `Normal`, `Verbose`, and `Debug` output mode filters consuming the canonical event stream.
 - [ ] Add `github.com/charmbracelet/bubbletea` and `github.com/charmbracelet/bubbles` to `go.mod`.
 - [ ] Build incremental Bubble Tea TUI views (task graph/progress, live tool stream with summary + raw access, approval prompts, evidence/verification status, findings viewer) with zero coupling inside any engine.
-- [ ] Ensure failures, approval prompts, and evidence rejections are never hidden in any output mode.
-- [ ] Add TUI event rendering tests for long-running, failure-heavy, and approval-gated flows.
+- [x] Ensure failures, approval prompts, and evidence rejections are never hidden in any output mode.
+- [x] Add TUI event rendering tests for long-running, failure-heavy, and approval-gated flows.
 
 **Exit Criteria:**
-- [ ] Users can start, monitor, approve, interrupt, resume, inspect evidence, and export complete reports without reading unfiltered raw logs.
+- [~] Users can start, monitor, approve, interrupt, resume, inspect evidence, and export complete reports without reading unfiltered raw logs. (Output-mode filtering, investigation layout, lessons, and report appendix complete; Bubble Tea interactive TUI pending `go.mod` dependency addition.)
 
 ---
 

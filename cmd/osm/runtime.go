@@ -12,6 +12,7 @@ import (
 	"caesar-osm/modules/loop"
 	"caesar-osm/modules/model"
 	"caesar-osm/modules/recon"
+	"caesar-osm/modules/runtime"
 	"caesar-osm/modules/scope"
 	"caesar-osm/modules/tools"
 	"context"
@@ -65,6 +66,8 @@ type App struct {
 	chatMsgs            []model.Msg
 	pendingScope        string
 	effortOverride      string
+	outputMode          OutputMode
+	engines             *runtime.EngineRegistry
 	activeGoal          string
 	lastPrompt          string
 	lastAnswer          string
@@ -99,13 +102,15 @@ type App struct {
 // NewApp initializes an App from validated configuration.
 func NewApp(cfg config.Config, cfgPath, runsDir string, ui *UI) *App {
 	a := &App{
-		cfg:     cfg,
-		cfgPath: cfgPath,
-		runsDir: runsDir,
-		ui:      ui,
-		usage:   model.NewUsageTracker(),
-		lineCh:  make(chan string, 32),
-		readyCh: make(chan struct{}, 1),
+		cfg:        cfg,
+		cfgPath:    cfgPath,
+		runsDir:    runsDir,
+		ui:         ui,
+		outputMode: OutputNormal,
+		engines:    newDefaultEngineRegistry(nil),
+		usage:      model.NewUsageTracker(),
+		lineCh:     make(chan string, 32),
+		readyCh:    make(chan struct{}, 1),
 	}
 	if ui != nil {
 		ui.suppressActivity = a.confirming.Load

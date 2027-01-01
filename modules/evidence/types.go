@@ -12,9 +12,11 @@ type Obs struct {
 	Out     string `json:"out,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
 	Ran     bool   `json:"ran,omitempty"`
-	Blocked bool   `json:"blocked,omitempty"`
-	Scope   string `json:"scope,omitempty"`
-	Target  string `json:"target,omitempty"`
+	Blocked  bool       `json:"blocked,omitempty"`
+	Scope    string     `json:"scope,omitempty"`
+	Target   string     `json:"target,omitempty"`
+	Category Category   `json:"category,omitempty"`
+	Trust    TrustLevel `json:"trust,omitempty"`
 }
 
 // Claim is a structured vulnerability assertion submitted to the Evidence Gate.

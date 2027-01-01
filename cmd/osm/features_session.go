@@ -1,6 +1,7 @@
 package main
 
 import (
+	"caesar-osm/modules/ctf"
 	"caesar-osm/modules/tools"
 	"cmp"
 	"context"
@@ -291,6 +292,13 @@ func (a *App) handleCTF(ctx context.Context, arg string) {
 		}
 	}
 
+	prof := ctf.Classify(ctf.ChallengeInput{
+		TargetPath: resolved.workDir,
+		Notes:      resolved.prompt,
+	})
+	if len(prof.Engines) > 0 {
+		a.ui.Info(fmt.Sprintf("CTF triage: kind=%s engines=%s", prof.Kind, strings.Join(prof.Engines, " -> ")))
+	}
 	prompt := ctfTaskPrompt(resolved.workDir, resolved.prompt)
 	a.StartInvestigation(ctx, prompt, "")
 }

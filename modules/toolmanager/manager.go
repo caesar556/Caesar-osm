@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -197,6 +198,13 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 			failures = append(failures, fmt.Sprintf("%s: %s", plan.Method, detail))
 			continue
 		}
+		// Verify integrity checksum for downloaded binaries before verification/registration.
+		if (plan.Method == MethodGitHubRelease || plan.Method == MethodOfficialBinary) && e.IntegritySHA256 != "" && e.BinaryName != "" {
+			if intErr := VerifyIntegritySHA256(filepath.Join(".osm-tools", e.BinaryName), e.IntegritySHA256); intErr != nil {
+				failures = append(failures, string(plan.Method)+": "+intErr.Error())
+				continue
+			}
+		}
 		// Verify that the tool actually works after installation.
 		limit := m.MaxVerify
 		if limit <= 0 {
@@ -210,6 +218,13 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 			}
 			vOut, vErr, vCode, vRunErr := m.runnerCmd(ctx, e.VerifyCommand)
 			if vRunErr == nil && vCode == 0 && strings.TrimSpace(vOut+vErr) != "" {
+				if strings.TrimSpace(e.HealthCommand) != "" {
+					hc := m.HealthCheck(ctx, e.Name)
+					if hc.State != StateAvailable {
+						failures = append(failures, string(plan.Method)+": health check failed: "+hc.Reason)
+						break
+					}
+				}
 				return Status{Tool: e.Name, State: StateInstalled, Version: firstVersion(vOut),
 					Compatible: true, Method: plan.Method, Command: plan.Command, Verified: true,
 					Reason:   "installed and verified via " + e.VerifyCommand,

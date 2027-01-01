@@ -33,6 +33,7 @@ func run(args []string) int {
 	scopeFlag := fs.String("scope", "", "explicit target scope allowlist (comma-separated hosts/CIDRs/wildcards)")
 	promptFlag := fs.String("prompt", "", "run one natural-language investigation prompt non-interactively")
 	modeFlag := fs.String("mode", "", "override approval mode (ask | auto_safe | yolo)")
+	outputFlag := fs.String("output", "normal", "event output verbosity (normal | verbose | debug)")
 	versionFlag := fs.Bool("version", false, "print version and exit")
 	workDirFlag := fs.String("work-dir", "", "extra directory (outside cwd) the agent may read and write")
 	evalFlag := fs.String("eval", "", "run the agent evaluation suite (all | conversation,decision,tools,security,autonomous,safety)")
@@ -152,6 +153,7 @@ func run(args []string) int {
 	}
 
 	app := NewApp(cfg, cfgPath, runsDir, ui)
+	app.outputMode = ParseOutputMode(*outputFlag)
 
 	if *workDirFlag != "" {
 		abs, err := filepath.Abs(*workDirFlag)
