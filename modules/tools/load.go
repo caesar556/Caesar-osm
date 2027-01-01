@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Extra: the chat's loadable tools and the session's resources behind them, one per osm session. A conversation
@@ -221,6 +222,14 @@ func (t *Tools) load(ctx context.Context, name string) Result {
 	}
 	if text, ok := t.playbook(name); ok {
 		return Result{Out: text, Input: name}
+	}
+	// Fuzzy skill resolution: accept a partial/ambiguous name and load the best
+	// matching playbook or learned lesson instead of failing on exact spelling.
+	if matches := t.SelectSkills(name, 1); len(matches) > 0 {
+		if text, ok := t.playbook(matches[0].Name); ok {
+			t.setActiveSkill(activeSkill{Name: matches[0].Name, Source: matches[0].Source, Score: matches[0].Score, At: time.Now().UTC()})
+			return Result{Out: "resolved \"" + name + "\" to " + matches[0].Name + ":\n" + text, Input: name}
+		}
 	}
 	return Result{Out: fmt.Sprintf("nothing called %q. Can load: %s.%s%s", name, t.loadable(), playbookList(Skills(t.Extra.Skills)), lessonList(Skills(t.Extra.Lessons))), Input: name}
 }

@@ -1,3 +1,8 @@
+---
+name: idor
+description: Change an object id in a request to reach another user's data or actions. Use when a request names an object: an id, uuid, filename, order or account number, in the path, query, body, a header or a cookie.
+---
+
 IDOR: change an object id in a request to reach another user's data or actions.
 
 Use when a request names an object: an id, uuid, filename, order or account number, in the path, query,

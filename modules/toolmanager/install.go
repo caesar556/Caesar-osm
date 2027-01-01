@@ -24,7 +24,8 @@ func UnsafeCommand(argv []string) bool {
 	head := strings.ToLower(filepathBase(argv[0]))
 	allowedHeads := map[string]bool{
 		"apt": true, "apt-get": true, "pip": true, "pip3": true, "pipx": true,
-		"go": true, "gh": true, "curl": false, "wget": false, "sh": false, "bash": false,
+		"go": true, "gh": true, "dotnet": true,
+		"curl": false, "wget": false, "sh": false, "bash": false,
 	}
 	ok, known := allowedHeads[head]
 	if known && !ok {
@@ -32,6 +33,18 @@ func UnsafeCommand(argv []string) bool {
 	}
 	if !known {
 		return true // only allowlisted installer binaries may run
+	}
+	// dotnet is a general runner: allow only `dotnet tool install <pkg> --tool-path <dir>`.
+	if head == "dotnet" {
+		if len(argv) < 5 || argv[1] != "tool" || argv[2] != "install" || argv[4] != "--tool-path" || len(argv) != 6 {
+			return true
+		}
+	}
+	if head == "go" && (len(argv) < 3 || argv[1] != "install") {
+		return true
+	}
+	if head == "gh" && (len(argv) < 4 || argv[1] != "release" || argv[2] != "download") {
+		return true
 	}
 	for _, arg := range argv {
 		if unsafeInstallRE.MatchString(arg) {
@@ -74,6 +87,26 @@ func SafeExecArgv(argv []string) bool {
 	return true
 }
 
+// IsReadOnlyArgv reports whether an argv is a detection/verification command
+// (no package installation or system mutation). Used for plan-mode gating.
+func IsReadOnlyArgv(argv []string) bool {
+	if len(argv) == 0 || !SafeExecArgv(argv) {
+		return false
+	}
+	head := strings.ToLower(filepathBase(argv[0]))
+	switch head {
+	case "apt", "apt-get", "pip", "pip3", "pipx", "go", "gh", "dotnet":
+		return false
+	}
+	for _, a := range argv[1:] {
+		la := strings.ToLower(a)
+		if la == "install" || strings.HasPrefix(la, "--install") {
+			return false
+		}
+	}
+	return true
+}
+
 func filepathBase(s string) string {
 	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
 		return s[i+1:]
@@ -83,12 +116,29 @@ func filepathBase(s string) string {
 
 // selectMethod prefers isolated, non-privileged methods before system-wide ones.
 var methodPriority = map[Method]int{
-	MethodPipx:          1,
-	MethodGoInstall:     2,
-	MethodOfficialBinary: 3,
-	MethodGitHubRelease: 4,
-	MethodPip:           5,
-	MethodApt:           6,
+	MethodPipx:           1,
+	MethodGoInstall:      2,
+	MethodDotnetTool:     3,
+	MethodOfficialBinary: 4,
+	MethodGitHubRelease:  5,
+	MethodPip:            6,
+	MethodApt:            7,
+}
+
+// PrivilegedInstallCommand returns the exact sudo command a user can run when
+// an isolated install is impossible. It is never executed by OSM.
+func PrivilegedInstallCommand(e Entry) string {
+	if e.AptPackage != "" && validToken(e.AptPackage) {
+		return "sudo apt-get install -y --no-install-recommends " + e.AptPackage
+	}
+	if e.Name != "" && validToolName(e.Name) {
+		return "sudo apt-get install -y --no-install-recommends " + e.Name
+	}
+	return ""
+}
+
+func validToolName(s string) bool {
+	return s != "" && safeArgRE.MatchString(s)
 }
 
 // PlanInstallation builds an allowlisted, parameterized installation plan for
@@ -201,6 +251,13 @@ func buildCommand(e Entry, m Method) (argv []string, isolated, privileged bool, 
 			return nil, false, false, fmt.Errorf("missing official binary metadata for %s", e.Name)
 		}
 		return []string{"gh", "release", "download", "--repo", e.GitHubRepo, "--pattern", e.BinaryName, "--output", ".osm-tools/" + e.BinaryName}, true, false, nil
+	case MethodDotnetTool:
+		if !validToken(e.DotnetTool) {
+			return nil, false, false, fmt.Errorf("missing dotnet tool package for %s", e.Name)
+		}
+		// --tool-path stays inside the session work directory (writable in the jail),
+		// avoiding a hidden host ~/.dotnet/tools path.
+		return []string{"dotnet", "tool", "install", e.DotnetTool, "--tool-path", ".osm-tools"}, true, false, nil
 	default:
 		return nil, false, false, fmt.Errorf("unsupported method: %s", m)
 	}

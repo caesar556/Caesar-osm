@@ -86,11 +86,11 @@ func (a *App) isReadOnlyCall(tool, input string) bool {
 	}
 	if tool == "tool_ensure" || tool == "failure_recover" {
 		var m map[string]any
-		if json.Unmarshal([]byte(input), &m) == nil {
+		if json.Unmarshal([]byte(input), &m) == nil && len(m) > 0 {
 			act, _ := m["action"].(string)
 			return act == "inspect" || act == "list" || act == "classify" || act == "research_technique"
 		}
-		return true
+		return false // fail closed: raw installer commands are never read-only
 	}
 	return false
 }

@@ -18,7 +18,10 @@ func (p GitHubProvider) Name() string { return "github" }
 
 func (p GitHubProvider) Supports(q Query) bool {
 	text := strings.ToLower(q.Text)
-	return q.Intent == IntentAdvisory || q.Intent == IntentExploitResearch || strings.Contains(text, "github.com") || strings.Contains(text, "advisory")
+	// Advisory DB only: general technique/error research uses
+	// GitHubDiscoveryProvider (repositories/issues) instead of unrelated CVEs.
+	return q.Intent == IntentAdvisory || strings.Contains(text, "advisory") ||
+		strings.Contains(text, "cve-") || strings.Contains(text, "ghsa-")
 }
 
 func (p GitHubProvider) Search(ctx context.Context, q Query, limit int) ([]Hit, error) {
@@ -82,6 +85,16 @@ func (p GitHubProvider) Search(ctx context.Context, q Query, limit int) ([]Hit, 
 	return out, nil
 }
 
+var githubQueryNoise = map[string]bool{
+	"advisory": true, "advisories": true, "vulnerability": true, "cve": true,
+	"command": true, "not": true, "found": true, "bash": true, "sh": true,
+	"line": true, "error": true, "failed": true, "no": true, "module": true,
+	"named": true, "install": true, "installation": true, "official": true,
+	"how": true, "to": true, "the": true, "a": true, "an": true, "for": true,
+	"in": true, "on": true, "with": true, "is": true, "of": true, "and": true,
+	"site:docs.python.org": true, "or": true,
+}
+
 func compactQueryForGitHub(q string) string {
 	replacer := strings.NewReplacer("site:github.com/advisories", " ", "site:github.com", " ", "site:", " ", "inurl:", " ", "intitle:", " ", "intext:", " ")
 	q = replacer.Replace(q)
@@ -90,18 +103,22 @@ func compactQueryForGitHub(q string) string {
 	out := make([]string, 0, len(fields))
 	seen := map[string]bool{}
 	for _, f := range fields {
-		lf := strings.ToLower(strings.TrimSpace(f))
-		if lf == "" || lf == "advisory" || lf == "advisories" || lf == "vulnerability" || lf == "cve" {
-			continue
-		}
-		if seen[lf] {
+		clean := strings.TrimFunc(strings.TrimSpace(f), func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+				r == '+' || r == '#' || r == '.' || r == '-' || r == '_' || r == '/')
+		})
+		lf := strings.ToLower(clean)
+		if lf == "" || githubQueryNoise[lf] || seen[lf] {
 			continue
 		}
 		seen[lf] = true
-		out = append(out, f)
-		if len(out) >= 6 {
+		out = append(out, clean)
+		if len(out) >= 5 {
 			break
 		}
+	}
+	if len(out) == 0 {
+		return strings.Join(fields[:min(3, len(fields))], " ")
 	}
 	return strings.Join(out, " ")
 }

@@ -61,6 +61,12 @@ func (t *Tools) Offer(ctx context.Context, task string) string {
 	if s := t.offerProofs(ctx, task); s != "" {
 		how = append(how, s)
 	}
+	if s := t.OfferSkills(task); s != "" {
+		how = append(how, "[selected playbook]\n"+s)
+	}
+	if s := t.OfferToolStrategy(ctx, task); s != "" {
+		how = append(how, "[tool strategy]\n"+s)
+	}
 	return strings.Join(how, "\n\n")
 }
 

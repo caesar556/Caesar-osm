@@ -97,6 +97,7 @@ type Engine struct {
 	ContextBuilder ContextBuilder     // 2.0 priority-ordered context builder
 	Intel          *intel.Manager     // persistent memory, domain workspaces & local learning
 	Domain         string             // active engagement domain for Intel reporting
+	OnVerified     func(claim, execInput, execOutput string) // optional verified-lesson hook
 	Cfg            Config
 
 	// Learned from provider 413/429 responses with an explicit per-minute token limit.
@@ -741,6 +742,18 @@ func (e *Engine) record(v evidence.Verdict) evidence.Verdict {
 					Reason:    v.Reason,
 				})
 			}
+		}
+	}
+	if e.OnVerified != nil && v.OK && v.ExecID != "" {
+		var input, output string
+		for _, ex := range e.State.Execs() {
+			if ex.ID == v.ExecID {
+				input, output = ex.Input, ex.Out
+				break
+			}
+		}
+		if input != "" {
+			e.OnVerified(v.Claim, input, output)
 		}
 	}
 	_ = e.auditWrite("verdict", map[string]any{"claim": v.Claim, "correlation_id": v.CorrelationID, "candidate_status": v.CandidateStatus,

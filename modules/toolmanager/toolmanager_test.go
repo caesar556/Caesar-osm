@@ -254,8 +254,11 @@ func TestFallbackMethodsAndDiagnosticReason(t *testing.T) {
 	if got.State != StateFailed {
 		t.Fatalf("want FAILED with diagnostic reasons, got %+v", got)
 	}
-	if !strings.Contains(got.Reason, "go_install: installer go unavailable") {
+	if !strings.Contains(got.Reason, "dotnet_tool: installer dotnet unavailable") {
 		t.Fatalf("diagnostic reason lost installer details: %q", got.Reason)
+	}
+	if got.InstallHint != "sudo apt-get install -y --no-install-recommends ilspycmd" {
+		t.Fatalf("expected exact privileged install hint, got %q", got.InstallHint)
 	}
 	// A tool with two valid isolated methods must try both when the first fails.
 	e := Entry{

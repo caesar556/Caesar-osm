@@ -91,11 +91,15 @@ type Tools struct {
 
 	regMu    sync.RWMutex
 	reg      *ToolRegistry
-	autoOnce sync.Once
-	toolMgr  *toolmanager.Manager
-	recoveryEng *recovery.Engine
-	osExecMu sync.Mutex
-	osExec   *osexec.Engine
+	autoOnce       sync.Once
+	strategyOnce   sync.Once
+	strategyText   string
+	toolMgr        *toolmanager.Manager
+	recoveryEng    *recovery.Engine
+	osExecMu       sync.Mutex
+	osExec         *osexec.Engine
+	installerOnce  sync.Once
+	installerEng   *osexec.Engine
 	execMu   sync.Mutex
 	exec     *execution.Orchestrator
 

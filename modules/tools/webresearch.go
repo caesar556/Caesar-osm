@@ -33,6 +33,9 @@ func (t *Tools) webProviders() webresearch.MultiProvider {
 		webresearch.NVDProvider{Endpoint: cfg.NVDEndpoint, APIKey: cfg.NVDAPIKey, Timeout: timeout},
 		webresearch.OSVProvider{Endpoint: cfg.OSVEndpoint, Timeout: timeout},
 		webresearch.GitHubProvider{Endpoint: cfg.GitHubEndpoint, Token: cfg.GitHubToken, Timeout: timeout},
+		// Keyless general-technical fallback (tools, errors, CTF techniques) when
+		// Google CSE / SearxNG are not configured. Configured providers run first.
+		webresearch.GitHubDiscoveryProvider{Token: cfg.GitHubToken, Timeout: timeout},
 	}}
 }
 

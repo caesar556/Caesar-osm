@@ -130,7 +130,7 @@ func TestRecoverySelectionAndInstallFix(t *testing.T) {
 		if len(argv) == 2 && argv[1] == "--version" {
 			return "installer 1.0", "", 0, nil
 		}
-		if len(argv) > 1 && argv[1] == "install" {
+		if len(argv) > 2 && argv[1] == "tool" && argv[2] == "install" {
 			installed = true
 			return "", "", 0, nil
 		}
@@ -191,7 +191,7 @@ func TestRecoveryFailureHandlingAndResearchOnly(t *testing.T) {
 func TestUnsafeRetryCommandRefused(t *testing.T) {
 	installed := false
 	run := &mockRunner{fn: func(argv []string) (string, string, int, error) {
-		if len(argv) > 1 && argv[1] == "install" {
+		if len(argv) > 2 && argv[1] == "tool" && argv[2] == "install" {
 			installed = true
 			return "", "", 0, nil
 		}

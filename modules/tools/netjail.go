@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -27,7 +28,7 @@ import (
 const netScript = `slirp=$1 loopback=$2 bwrap=$3; shift 3
 exec 5>&1
 coproc J { exec "$bwrap" --bind / / --dev-bind /dev /dev --unshare-user --uid 0 --gid 0 --unshare-net --cap-add ALL --die-with-parent -- bash -c '
-	nft=$1 ip=$2 hosts=$3 routes=$4 rules=$5; shift 5
+	nft=$1 ip=$2 hosts=$3 routes=$4 rules=$5 regs=$6; shift 6
 	echo $$
 	read -r go && [ "$go" = go ] || exit 125
 	exec >&5 5>&- </dev/null
@@ -170,6 +171,19 @@ func (b Box) netCommandFinal(ctx context.Context, final []string) (string, []str
 		"ct original ip daddr 127.0.0.53 reject\n" +
 		deny + // loopback destinations are admitted only by the scoped address rules below
 		"icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n")
+	if b.AllowToolRegistries {
+		// Tool-manager installer jobs only: DNS via slirp plus current IPs of
+		// allowlisted package registries. Target scope is still enforced for
+		// every other destination and for every non-installer call.
+		r.WriteString("ip daddr 10.0.2.3 udp dport 53 accept\n")
+		for _, a := range registryIPs(ctx) {
+			fam := "ip6"
+			if a.Is4() {
+				fam = "ip"
+			}
+			fmt.Fprintf(&r, "%s daddr %s tcp dport { 80, 443 } accept\n", fam, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
 	for _, p := range nets {
 		if p.Addr().Is4() {
 			allowed := []netip.Prefix{p.Masked()}
@@ -196,8 +210,67 @@ func (b Box) netCommandFinal(ctx context.Context, final []string) (string, []str
 	}
 	r.WriteString("reject with icmpx type admin-prohibited\n}\n}")
 	hosts, _ := os.ReadFile("/etc/hosts")
-	argv := append([]string{"-c", netScript, "netjail", slirp, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], bwrap, nft, ip, string(hosts) + "\n" + names, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], r.String()}, final...)
+	if b.AllowToolRegistries && b.Dir != "" {
+		// slirp4netns serves DNS at 10.0.2.3; the host's systemd-resolved
+		// 127.0.0.53 is rejected by the jail firewall. Overlay a registry-only
+		// resolver inside the tool-installer jail.
+		resolv := filepath.Join(b.Dir, ".osm-registry-resolv.conf")
+		if os.WriteFile(resolv, []byte("nameserver 10.0.2.3\n"), 0o600) == nil {
+			insert := -1
+			for i, a := range final {
+				if a == "--new-session" {
+					insert = i + 1 // last bwrap flag, before prlimit/argv
+					break
+				}
+			}
+			if insert >= 0 {
+				target := "/etc/resolv.conf"
+			if real, err := filepath.EvalSymlinks(target); err == nil && real != "" {
+				target = real
+			}
+			binds := []string{"--ro-bind", resolv, target}
+				final = append(final[:insert], append(binds, final[insert:]...)...)
+			}
+		}
+	}
+	argv := append([]string{"-c", netScript, "netjail", slirp, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], bwrap, nft, ip, string(hosts) + "\n" + names, map[bool]string{true: "yes", false: "no"}[len(loopbacks) > 0], r.String(), "no"}, final...)
 	return "bash", argv, nil
+}
+
+// toolRegistryHosts are the only package/CDN endpoints reachable by the tool
+// manager's allowlisted installers when AllowToolRegistries is set.
+var toolRegistryHosts = []string{
+	"pypi.org", "files.pythonhosted.org", "proxy.golang.org", "sum.golang.org",
+	"github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+	"github-releases.githubusercontent.com", "release-assets.githubusercontent.com",
+	"registry.npmjs.org",
+}
+
+func registryIPs(ctx context.Context) []netip.Addr {
+	resolver := net.DefaultResolver
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	seen := map[netip.Addr]bool{}
+	var out []netip.Addr
+	for _, host := range toolRegistryHosts {
+		addrs, err := resolver.LookupIPAddr(probe, host)
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			na, ok := netip.AddrFromSlice(a.IP)
+			if !ok {
+				continue
+			}
+			ip := na.Unmap()
+			if !ip.IsGlobalUnicast() || ip.IsLoopback() || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func prefixesOverlap(a, b netip.Prefix) bool {

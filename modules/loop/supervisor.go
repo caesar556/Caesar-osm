@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,6 +76,9 @@ type DefaultSupervisor struct {
 	hangs         map[string]int    // command/tool signature -> hang/timeout count
 	effectDone    map[string]bool   // effect keys already run this attempt
 	hinted        bool              // the learned-lessons discovery nudge fired this job
+	installStreak int               // consecutive install/tool_ensure attempts without progress
+	failStreak    int               // consecutive failed tool calls without progress
+	goalNoted     bool              // a verified-looking goal marker was already flagged
 }
 
 func (s *DefaultSupervisor) clock() time.Time {
@@ -114,6 +118,7 @@ func (s *DefaultSupervisor) NewAttempt() {
 	s.targetFails = map[string]int{}
 	s.hangs = map[string]int{}
 	s.effectDone = map[string]bool{}
+	s.installStreak, s.failStreak, s.goalNoted = 0, 0, false
 }
 // NewJob starts a fresh job (one chat message): the per-attempt state and the caps both reset.
 func (s *DefaultSupervisor) NewJob() {
@@ -163,6 +168,9 @@ var (
 		`(nc|ncat|netcat)\s+(-\w*\s+)*-\w*l|python3?\s+-m\s+http|serve\s+-|npm\s+start|node\s+server)`)
 	supBackground = regexp.MustCompile(`(^|[^&>])&([^&>]|$)|\bnohup\b|\btimeout\s`)
 	supFindRoot   = regexp.MustCompile(`\bfind\s+/(\s|$)`)
+	// Install/tool-probing commands that can burn an entire step budget offline.
+	supInstallCmd = regexp.MustCompile(`(?i)\b(apt(?:-get)?\s+install|pip3?\s+install|pipx\s+install|go\s+install|dotnet\s+tool\s+install|gh\s+release\s+download|which\s+(?:de4dot|ilspycmd|r2|rizin|ghidra))\b|"action"\s*:\s*"ensure"|"name"\s*:\s*"(?:ilspycmd|de4dot|wine|monodis|ghidra|rizin|radare2)"`)
+	supGoalFlag   = regexp.MustCompile(`flag\{[A-Za-z0-9_+\-]{3,}\}`)
 	supDevnull    = regexp.MustCompile(`\s*2>\s*/dev/null`)
 	supHeadTail   = regexp.MustCompile(`\s*\|\s*(?:head|tail)(?:\s+-n?\s*\d+)?\s*($|[;|&])`)
 	supEchoEnd    = regexp.MustCompile(`\s*;\s*echo\s*$`)
@@ -463,6 +471,37 @@ func (s *DefaultSupervisor) After(name, args, out string) (string, bool) {
 			FailureInvalidArg, FailureNetworkError, FailureToolError:
 			s.Failures.Record(name, args, out)
 		}
+	}
+
+	// Bounded install-loop and failure-recovery governance: prevent dozens of
+	// wasted steps probing offline package managers or retrying the same dead end.
+	if supInstallCmd.MatchString(name + " " + args) {
+		s.installStreak++
+		if s.installStreak >= 4 {
+			out += "\n(install loop detected: " + strconv.Itoa(s.installStreak) +
+				" consecutive package/tool install attempts. Stop installing, solve with local tools or scripts, " +
+				"or ask the user to install the exact missing tool with sudo.)"
+			stuck = true
+		}
+	} else if strings.TrimSpace(out) != "" {
+		s.installStreak = 0
+	}
+	if strings.Contains(out, "not run:") || strings.Contains(out, "command not found") ||
+		strings.Contains(out, "No such file") || strings.Contains(out, "exit 1") {
+		s.failStreak++
+		if s.failStreak == 3 {
+			out += "\n(3 consecutive tool failures: call failure_recover with the exact failing command and stderr to classify and research a fix, or switch technique.)"
+		}
+		if s.failStreak >= 5 && !stuck {
+			stuck = true
+			out += "\n(5 consecutive failures without progress: stop probing and reassess from the evidence already collected.)"
+		}
+	} else if !strings.Contains(out, "(identical to") {
+		s.failStreak = 0
+	}
+	if !s.goalNoted && supGoalFlag.MatchString(out) {
+		s.goalNoted = true
+		out += "\n(flag candidate observed in tool output: stop exploring, verify the exact flag in tool output and report it; do not guess.)"
 	}
 
 	return out, stuck

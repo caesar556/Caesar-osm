@@ -173,6 +173,55 @@ func readOnlyOSExec(args string) bool {
 	return readOnlyShell(string(b))
 }
 
+// executeInstaller runs allowlisted toolmanager commands in a dedicated jailed
+// osexec engine with network access restricted to allowlisted package registries.
+// It never shares the target-facing engine's network permissions.
+func (t *Tools) ExecuteInstaller(ctx context.Context, in string, req osexec.ExecRequest) Result {
+	return t.executeInstaller(ctx, in, req)
+}
+
+func (t *Tools) executeInstaller(ctx context.Context, in string, req osexec.ExecRequest) Result {
+	s := t.shared()
+	s.installerOnce.Do(func() {
+		bwrap, err := bwrapBinary()
+		if err != nil {
+			return
+		}
+		workDir := s.Box.Dir
+		if strings.TrimSpace(workDir) == "" {
+			workDir = s.Box.Home
+		}
+		eng, err := osexec.New(osexec.Config{
+			WorkDir:             workDir,
+			BwrapPath:           bwrap,
+			HomeDir:             s.Box.Home,
+			SpillDir:            s.Box.Spill,
+			DefaultTimeout:      2 * time.Minute,
+			AllowDirectFallback: false,
+			Net:                 true,
+			NetworkWrap: func(ctx context.Context, argv []string) (string, []string, error) {
+				b := s.box()
+				b.Net = true
+				b.AllowToolRegistries = true
+				return b.netCommandFinal(ctx, argv)
+			},
+			Policy:    s.Policy(),
+			ExtraDirs: s.Box.ExtraDirs,
+			Hide:      s.Box.Hide,
+			Show:      s.Box.Show,
+			Env:       s.Box.Env,
+		})
+		if err == nil {
+			s.installerEng = eng
+			_ = s.executionOrchestrator().Register("osexec_install", osExecWorker{engine: eng})
+		}
+	})
+	if s.installerEng == nil {
+		return Result{Out: "(not run: jailed installer engine unavailable)", Input: in, Blocked: "OSM sandbox unavailable"}
+	}
+	return s.executeOSWorker(ctx, "tool_ensure", in, osExecJob{Operation: "exec", Exec: req}, 2*time.Minute, "osexec_install")
+}
+
 // CloseOSEngine terminates any running background processes managed by the OS Execution Engine.
 func (t *Tools) CloseOSEngine() {
 	s := t.shared()

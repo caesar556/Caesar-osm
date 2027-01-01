@@ -2,6 +2,7 @@ package toolmanager
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -150,8 +151,9 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 	candidates := installationPlans(e)
 	if len(candidates) == 0 {
 		return Status{Tool: e.Name, State: StateBlocked,
-			Reason:   "no safe, allowlisted installation method available for " + e.Name + " (installer prerequisites absent or unvetted)",
-			Category: e.Category, UpdatedAt: time.Now().UTC()}
+			Reason:      "no safe, allowlisted installation method available for " + e.Name + " (installer prerequisites absent or unvetted)",
+			InstallHint: PrivilegedInstallCommand(e),
+			Category:    e.Category, UpdatedAt: time.Now().UTC()}
 	}
 	var failures []string
 	var lastPlan Plan
@@ -172,8 +174,9 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 				Reason: plan.Reason, Privileged: true,
 			}) {
 				return Status{Tool: e.Name, State: StateBlocked, Method: plan.Method,
-					Reason:   "user approval denied for system-level installation",
-					Category: e.Category, UpdatedAt: time.Now().UTC()}
+					Reason:      "user approval denied for system-level installation",
+					InstallHint: PrivilegedInstallCommand(e),
+					Category:    e.Category, UpdatedAt: time.Now().UTC()}
 			}
 		}
 		if UnsafeCommand(plan.Command) {
@@ -181,13 +184,13 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 			continue
 		}
 		// Prefer an isolated method whose installer binary is actually present.
-		if _, stderr, code, err := m.Runner.Run(ctx, []string{plan.Command[0], "--version"}); err != nil || code != 0 {
-			failures = append(failures, fmt.Sprintf("%s: installer %s unavailable (%s)", plan.Method, plan.Command[0], firstLine(stderr)))
+		if vOut, stderr, code, err := m.Runner.Run(ctx, []string{plan.Command[0], "--version"}); err != nil || code != 0 {
+			failures = append(failures, fmt.Sprintf("%s: installer %s unavailable (%s)", plan.Method, plan.Command[0], installerDetail(vOut, stderr)))
 			continue
 		}
 		stdout, stderr, code, err := m.Runner.Run(ctx, plan.Command)
 		if err != nil || code != 0 {
-			detail := firstLine(strings.TrimSpace(stderr + "\n" + stdout))
+			detail := installerDetail(stdout, stderr)
 			if detail == "" {
 				detail = fmt.Sprintf("exit %d", code)
 			}
@@ -212,7 +215,7 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 					Reason:   "installed and verified via " + e.VerifyCommand,
 					Category: e.Category, UpdatedAt: time.Now().UTC()}
 			}
-			lastErr = firstLine(strings.TrimSpace(vErr + "\n" + vOut))
+			lastErr = installerDetail(vOut, vErr)
 			if lastErr == "" {
 				lastErr = fmt.Sprintf("exit %d", vCode)
 			}
@@ -220,8 +223,9 @@ func (m *Manager) ensure(ctx context.Context, name string) Status {
 		}
 	}
 	return Status{Tool: e.Name, State: StateFailed, Method: lastPlan.Method, Command: lastPlan.Command,
-		Reason:   strings.Join(failures, "; "),
-		Category: e.Category, UpdatedAt: time.Now().UTC()}
+		Reason:      strings.Join(failures, "; "),
+		InstallHint: PrivilegedInstallCommand(e),
+		Category:    e.Category, UpdatedAt: time.Now().UTC()}
 }
 
 func (m *Manager) lookup(ctx context.Context, name string) (Entry, bool) {
@@ -350,4 +354,36 @@ func firstLine(s string) string {
 		s = s[:160]
 	}
 	return s
+}
+
+// installerDetail extracts an actionable error line from an os_exec JSON result
+// (which embeds stdout/stderr inside one JSON line) or from plain runner output.
+func installerDetail(stdout, stderr string) string {
+	combined := strings.TrimSpace(strings.TrimSpace(stderr) + "\n" + strings.TrimSpace(stdout))
+	if strings.HasPrefix(combined, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(combined), &obj) == nil {
+			for _, key := range []string{"stderr", "stdout", "error", "blocked"} {
+				if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+					// Take the last few non-empty lines: installers often print a
+					// progress line before the actual failure reason.
+					lines := strings.Split(strings.TrimSpace(v), "\n")
+					var tail []string
+					for i := len(lines) - 1; i >= 0 && len(tail) < 3; i-- {
+						if s := strings.TrimSpace(lines[i]); s != "" {
+							tail = append([]string{firstLine(s)}, tail...)
+						}
+					}
+					joined := strings.Join(tail, " | ")
+					if len(joined) > 500 {
+						joined = joined[:500] + "…"
+					}
+					if joined != "" {
+						return joined
+					}
+				}
+			}
+		}
+	}
+	return firstLine(combined)
 }

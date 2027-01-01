@@ -31,6 +31,7 @@ const (
 	MethodGoInstall     Method = "go_install"
 	MethodGitHubRelease Method = "github_release"
 	MethodOfficialBinary Method = "official_binary"
+	MethodDotnetTool    Method = "dotnet_tool"
 )
 
 // Entry describes how to detect, install, and verify one tool.
@@ -50,6 +51,7 @@ type Entry struct {
 	GitHubRepo   string `json:"github_repo,omitempty"`   // owner/repo
 	BinaryURL    string `json:"binary_url,omitempty"`    // official release URL
 	BinaryName   string `json:"binary_name,omitempty"`
+	DotnetTool   string `json:"dotnet_tool,omitempty"`   // dotnet tool install --tool-path
 	Privileged   bool   `json:"privileged,omitempty"`    // system-wide install requires approval
 	Category     string `json:"category,omitempty"`      // reverse|network|forensics|crypto|pwn|general
 }
@@ -94,6 +96,9 @@ type Status struct {
 	Verified   bool      `json:"verified"`
 	Cached     bool      `json:"cached,omitempty"`
 	Category   string    `json:"category,omitempty"`
+	// InstallHint carries the exact sudo/root command when a tool cannot be
+	// installed without privileges. It is displayed to the user, never executed.
+	InstallHint string    `json:"install_hint,omitempty"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 

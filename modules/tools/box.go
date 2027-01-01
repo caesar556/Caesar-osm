@@ -30,6 +30,9 @@ const MaxOut = 3000 // chars of tool output the model sees (ctf/env.py)
 type Box struct {
 	Dir, Home string
 	ExtraDirs []string // additional directories the model may read and write (e.g. a challenge file outside cwd)
+	// AllowToolRegistries permits the tool manager's parameterized installers to
+	// reach allowlisted package-registry hosts only. Never set on target-facing calls.
+	AllowToolRegistries bool
 	Hide      []string
 	Show      []string
 	Env       []string // "K=V" set in the jail besides the basics

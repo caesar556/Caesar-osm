@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -31,14 +32,16 @@ func (a autonomousAdapter) Run(ctx context.Context, argv []string) (string, stri
 	if !toolmanager.SafeExecArgv(argv) {
 		return "", "unsafe command rejected", 126, fmt.Errorf("unsafe command rejected")
 	}
-	// Ask through the existing approval path for install/run commands. Detection
-	// and verification commands are read-only; install commands are not.
+	// The outer tool_ensure call has already passed the approval gate (and
+	// approvalAdapter handles privileged installs explicitly). Enforce plan mode
+	// here without re-prompting the user for every detection/verification step;
+	// executeOS still runs the scope check on the exact argv.
 	in := strings.Join(argv, " ")
-	if s, ok := a.t.allowed(ctx, "tool_ensure", in); !ok {
-		return s.Out, s.Blocked, 126, fmt.Errorf("blocked: %s", s.Blocked)
+	if a.t.Plan && !toolmanager.IsReadOnlyArgv(argv) {
+		return "(not run: plan mode: tool installation is disabled)", "plan mode", 126, fmt.Errorf("plan mode")
 	}
 	req := osexec.ExecRequest{Command: argv[0], Args: append([]string{}, argv[1:]...)}
-	res := a.t.executeOS(ctx, "tool_ensure", in, osExecJob{Operation: "exec", Exec: req}, 2*time.Minute)
+	res := a.t.executeInstaller(ctx, in, req)
 	// executeOS puts the command's combined output in Out and any gate/approval
 	// block reason in Blocked. Surface both so installation errors are visible.
 	errText := strings.TrimSpace(res.Blocked)
@@ -95,7 +98,11 @@ func (t *Tools) EnableAutonomousTooling() {
 			_ = json.Unmarshal([]byte(in), &req)
 			return req.Action == "inspect" || req.Action == "list"
 		},
-		Destructive: func(in string) bool { return true },
+		Destructive: func(in string) bool {
+			var req struct{ Action string }
+			_ = json.Unmarshal([]byte(in), &req)
+			return strings.ToLower(strings.TrimSpace(req.Action)) != "inspect" && strings.ToLower(strings.TrimSpace(req.Action)) != "list"
+		},
 		Independent: func(string) bool { return false },
 	}, t.callToolEnsure)
 
@@ -115,6 +122,108 @@ func (t *Tools) EnableAutonomousTooling() {
 		},
 		Independent: func(string) bool { return false },
 	}, t.callFailureRecover)
+}
+
+// toolStrategy defines which allowlisted tools are most useful for each
+// challenge family, ordered so local/offline analysis comes before installs.
+var toolStrategy = []struct {
+	category string
+	signals  []string
+	tools    []string
+	playbook string
+}{
+	{"reverse", []string{"reverse", "disassembl", "decompil", "obfuscat", "confuserex", "pe32", "elf", "exe", "apk", "binary", "dotnet", ".net"},
+		[]string{"file", "strings", "objdump", "readelf", "nm", "xxd", "r2", "ghidra", "gdb", "ilspycmd", "monodis", "upx"}, "ctf-reverse"},
+	{"pwn", []string{"pwn", "overflow", "rop", "shellcode", "libc", "format string", "gdb", "exploit"},
+		[]string{"file", "checksec", "readelf", "objdump", "gdb", "pwntools", "ropper", "one_gadget", "seccomp-tools"}, "ctf-pwn"},
+	{"crypto", []string{"crypto", "rsa", "aes", "cipher", "xor", "base64", "rot13", "hash", "prng", "ecdsa", "padding", "lattice"},
+		[]string{"python3", "openssl", "z3-solver", "RsaCtfTool", "hashpump", "john", "hashcat"}, "ctf-crypto"},
+	{"forensics", []string{"forensic", "stego", "pcap", "archive", "zip", "rar", "7z", "binwalk", "exif", "wordlist", "password", "png", "jpeg"},
+		[]string{"file", "unzip", "7z", "unrar", "binwalk", "strings", "xxd", "exiftool", "zsteg", "steghide", "pngcheck", "foremost", "john"}, "ctf-forensics"},
+	{"web", []string{"http", "url", "web", "sqli", "xss", "ssrf", "jwt", "api", "flask", "php", "cookie"},
+		[]string{"curl", "jq", "ffuf", "sqlmap", "nuclei", "nmap"}, "ctf-web"},
+}
+
+// OfferToolStrategy injects a compact, task-driven tool selection hint plus
+// already-available local tool inventory into the workflow guidance. This
+// replaces blind install probing (observed in live CTF runs) with a concrete
+// local-first plan.
+func (t *Tools) OfferToolStrategy(ctx context.Context, task string) string {
+	if t == nil || t.toolMgr == nil {
+		return ""
+	}
+	t.strategyOnce.Do(func() { t.strategyText = t.buildToolStrategy(ctx, task) })
+	return t.strategyText
+}
+
+type toolChoice struct {
+	category string
+	tools    []string
+	playbook string
+	score    int
+}
+
+func (t *Tools) buildToolStrategy(ctx context.Context, task string) string {
+	low := strings.ToLower(task)
+	var chosen []toolChoice
+	for _, s := range toolStrategy {
+		score := 0
+		for _, sig := range s.signals {
+			if strings.Contains(low, sig) {
+				score++
+			}
+		}
+		if score > 0 {
+			chosen = append(chosen, toolChoice{category: s.category, tools: s.tools, playbook: s.playbook, score: score})
+		}
+	}
+	const defaultTools = "file, strings, objdump, readelf, xxd, python3"
+	if len(chosen) == 0 {
+		// Generic CTF/local binary task: still give a local-first baseline.
+		if strings.Contains(low, "flag{") || strings.Contains(low, "ctf") {
+			chosen = append(chosen, toolChoice{category: "general",
+				tools: []string{"file", "strings", "xxd", "unzip", "7z", "python3", "binwalk"},
+				playbook: "solve-challenge", score: 1})
+		} else {
+			return ""
+		}
+	}
+	sort.SliceStable(chosen, func(i, j int) bool { return chosen[i].score > chosen[j].score })
+	want := map[string]bool{}
+	var ordered []string
+	for _, c := range chosen {
+		for _, name := range c.tools {
+			if !want[name] {
+				want[name] = true
+				ordered = append(ordered, name)
+			}
+		}
+	}
+	// A fixed local-first baseline for any local file challenge.
+	for _, name := range strings.Split(defaultTools, ", ") {
+		if !want[name] {
+			want[name] = true
+			ordered = append(ordered, name)
+		}
+	}
+	if len(ordered) > 14 {
+		ordered = ordered[:14]
+	}
+	var avail, missing []string
+	for _, name := range ordered {
+		if st := t.toolMgr.Inspect(ctx, name); st.State == toolmanager.StateAvailable {
+			avail = append(avail, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Local-first tool inventory for this task: available=[%s]; missing=[%s].\n",
+		strings.Join(avail, ", "), strings.Join(missing, ", "))
+	b.WriteString("Use the available local tools first; call tool_ensure only for a specific tool you actually need. ")
+	b.WriteString("Before installing anything, check whether a local script or cached library solves the task. ")
+	b.WriteString("If a tool requires sudo/root to install and no isolated method works, stop and give the user the exact install command from tool_ensure's install_hint rather than looping on package managers.")
+	return b.String()
 }
 
 // officialMetadataSource queries the existing webresearch providers for
@@ -179,7 +288,7 @@ func (t *Tools) callToolEnsure(ctx context.Context, args string) Result {
 	if err := json.Unmarshal([]byte(args), &in); err != nil {
 		return Result{Out: "arguments must be a JSON object: " + err.Error(), Input: args}
 	}
-	t.autoOnce.Do(func() { t.EnableAutonomousTooling() })
+	t.EnableAutonomousTooling()
 	if t.toolMgr == nil {
 		return Result{Out: "(tool manager unavailable)", Input: args}
 	}
@@ -218,7 +327,7 @@ func (t *Tools) callFailureRecover(ctx context.Context, args string) Result {
 	if err := json.Unmarshal([]byte(args), &in); err != nil {
 		return Result{Out: "arguments must be a JSON object: " + err.Error(), Input: args}
 	}
-	t.autoOnce.Do(func() { t.EnableAutonomousTooling() })
+	t.EnableAutonomousTooling()
 	if t.recoveryEng == nil {
 		return Result{Out: "(recovery unavailable)", Input: args}
 	}
@@ -256,6 +365,21 @@ func (t *Tools) callFailureRecover(ctx context.Context, args string) Result {
 			return nil
 		}); err != nil {
 			return Result{Out: "recovery error: " + err.Error(), Input: args}
+		}
+		if res.Recovered && t.Extra != nil && t.Extra.Lessons != "" && len(res.Attempts) > 0 {
+			a := res.Attempts[len(res.Attempts)-1]
+			name := "recover-" + a.Action.Tool
+			if name == "recover-" {
+				name = "recover-" + strings.ToLower(strings.ReplaceAll(string(f.Category), " ", "-"))
+			}
+			body := fmt.Sprintf("Observed failure: `%s` (category %s).\nVerified local fix: %s via %s.\nRetry result: exit %d.\n",
+				FirstLine(f.Command), f.Category, a.Action.Reason, a.Action.Kind, a.RetryExit)
+			if out := strings.TrimSpace(a.RetryOut); out != "" {
+				body += "Verified output: " + FirstLine(out) + "\n"
+			}
+			_, _ = SaveLesson(t.Extra.Lessons, name,
+				"Recovery: "+string(f.Category)+" ("+f.Tool+")",
+				"Use when "+f.Tool+" fails with "+string(f.Category)+" during a local security task.", body)
 		}
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return Result{Out: string(b), Input: args, Ran: true}

@@ -148,6 +148,10 @@ func (t *Tools) executeBox(ctx context.Context, b Box, name, in string, check fu
 }
 
 func (t *Tools) executeOS(ctx context.Context, name, in string, req osExecJob, timeout time.Duration) Result {
+	return t.executeOSWorker(ctx, name, in, req, timeout, "osexec")
+}
+
+func (t *Tools) executeOSWorker(ctx context.Context, name, in string, req osExecJob, timeout time.Duration, workerName string) Result {
 	payload, _ := json.Marshal(req)
 	check := func(sc scope.Scope) error {
 		if req.Operation != "exec" {
@@ -160,7 +164,7 @@ func (t *Tools) executeOS(ctx context.Context, name, in string, req osExecJob, t
 	if t.Extra != nil {
 		investigation = t.Extra.Investigation
 	}
-	job := t.executionOrchestrator().Execute(ctx, execution.Job{Tool: name, Worker: "osexec", Input: in, Investigation: investigation,
+	job := t.executionOrchestrator().Execute(ctx, execution.Job{Tool: name, Worker: workerName, Input: in, Investigation: investigation,
 		Target: linkRE.FindString(in), Network: t.Box.Net, Timeout: timeout, Payload: payload}, check)
 	if strings.Contains(job.Blocked, "network sandbox") || strings.Contains(job.Error, "network sandbox:") {
 		t.rememberNetworkFailure(job.Error + " " + job.Blocked)

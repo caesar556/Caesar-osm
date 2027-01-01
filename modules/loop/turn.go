@@ -161,7 +161,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		msgs = e.withRenderedContext(msgs)
 		var rep model.Reply
 		var err error
-		toolSchemaRetries, compactRetries := 0, 0
+		toolSchemaRetries, compactRetries, sigRetries, signedRepairRetries := 0, 0, 0, 0
 		rateWaited, rateWaits, rlBackoff := time.Duration(0), 0, 3*time.Second
 		for {
 			// Untrusted-data envelope (W4): wrap tool messages in the request copy
@@ -275,6 +275,22 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 					rep, err = fb, nil
 				}
 			}
+			// Gemini thinking mode occasionally rejects replayed functionCall
+			// parts whose thought_signature was invalidated by a repaired or
+			// re-IDed tool call. One bounded recovery: strip stale signatures
+			// from history, disable reasoning effort for this step and retry.
+			if err != nil && ctx.Err() == nil && sigRetries == 0 && strings.Contains(strings.ToLower(err.Error()), "thought_signature") {
+				sigRetries++
+				e.note("[agent] thought_signature rejected; retrying once without stale signatures or reasoning effort")
+				for i := range sendMsgs {
+					for j := range sendMsgs[i].ToolCalls {
+						sendMsgs[i].ToolCalls[j].ExtraContent = nil
+					}
+				}
+				noEffort := "off"
+				p.Effort = noEffort
+				continue
+			}
 			if err != nil && ctx.Err() == nil && toolSchemaRetries == 0 && rejectedUnknownTool(err) {
 				toolSchemaRetries++
 				e.note("[agent] model requested an unadvertised tool; retrying with the available OSM tools")
@@ -303,6 +319,11 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			}
 			m.Content, m.Reasoning = raw, ""
 		}
+		origIDs := make([]string, len(m.ToolCalls))
+		for i, tc := range m.ToolCalls {
+			origIDs[i] = tc.ID
+		}
+		callsBeforeRepair := len(m.ToolCalls)
 		var calls []tools.Call
 		for _, c := range m.ToolCalls {
 			calls = append(calls, tools.Call{Name: c.Function.Name, Args: c.Function.Arguments})
@@ -320,6 +341,16 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 		}
 		if final {
 			calls, m.ToolCalls = nil, nil
+		}
+		// Gemini thinking mode signs every functionCall in the reply. Fabricating
+		// split/repaired calls would put unsigned functionCall parts into history
+		// and the next turn fails with HTTP 400 thought_signature. Instead, ask
+		// the model once to emit a single well-formed tool call per reply.
+		if signedCalls(m.ToolCalls) && concatenatedCalls(calls, m.ToolCalls, e.Tools) && signedRepairRetries == 0 {
+			signedRepairRetries++
+			e.note("[agent] signed malformed tool call; asking for one well-formed call instead of splitting it")
+			msgs = append(msgs, model.Msg{Role: "user", Content: "[osm] Your previous reply contained more than one tool call concatenated into one functionCall. Emit exactly ONE well-formed tool call per reply with valid JSON arguments; the follow-up call will be made in the next step."})
+			continue
 		}
 		// Provider-quirk repair before execution and before the assistant turn
 		// is stored: some models concatenate parallel tool-call names as well as
@@ -390,6 +421,7 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 			}
 			calls, m.ToolCalls = expandedCalls, expandedToolCalls
 		}
+		splitOrRepaired := len(m.ToolCalls) != callsBeforeRepair
 		seenIDs := map[string]bool{}
 		for i := range calls {
 			if fixed := fixConcatArgs(calls[i].Args); fixed != calls[i].Args {
@@ -402,6 +434,17 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 					m.ToolCalls[i].ID = fmt.Sprintf("call_%d_%d", st.Steps()+1, i)
 				}
 				seenIDs[m.ToolCalls[i].ID] = true
+			}
+		}
+		// If any call was split, repaired or re-IDed, its provider signature no
+		// longer matches the stored call; clear signatures on all calls in this
+		// message so replaying history never trips a thought_signature 400.
+		for i := range m.ToolCalls {
+			if splitOrRepaired || m.ToolCalls[i].ID != origIDs[i] {
+				for j := range m.ToolCalls {
+					m.ToolCalls[j].ExtraContent = nil
+				}
+				break
 			}
 		}
 		msgs = append(msgs, model.Msg{Role: "assistant", Content: m.Content, Reasoning: m.Reasoning, ToolCalls: m.ToolCalls})
@@ -691,4 +734,30 @@ func (e *Engine) fallbackExecutorReply(ctx context.Context, msgs []model.Msg, sc
 	e.markTokens(rep.PromptTokens + rep.GenTokens)
 	e.note("[agent] primary executor provider failed; completed this step through the configured role fallback")
 	return rep, true
+}
+
+// signedCalls reports whether the provider attached thought signatures to any
+// functionCall part (Gemini thinking mode).
+func signedCalls(tcs []model.ToolCall) bool {
+	for _, tc := range tcs {
+		if len(tc.ExtraContent) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// concatenatedCalls detects the malformed parallel-call shape that would
+// require fabricating unsigned tool calls in a signed history.
+func concatenatedCalls(calls []tools.Call, tcs []model.ToolCall, t *tools.Tools) bool {
+	if t == nil || len(calls) == 0 || len(calls) != len(tcs) {
+		return false
+	}
+	names := toolNames(t.Schema())
+	for i, c := range calls {
+		if len(splitConcatNames(tcs[i].Function.Name, names)) > 1 || len(splitConcatArgs(c.Args)) > 1 {
+			return true
+		}
+	}
+	return false
 }

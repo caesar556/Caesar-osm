@@ -290,6 +290,17 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 		CoverageMatrix: cov,
 		Graph:          g,
 		ContextBuilder: loop.PriorityContextBuilder{},
+		OnVerified: func(claim, execInput, execOutput string) {
+			if home == "" {
+				return
+			}
+			// Save reusable verified technique lessons from local execution only.
+			if lessons := filepath.Join(home, ".osm", "lessons"); lessons != "" {
+				body := "Verified command: " + tools.FirstLine(execInput) + "\nResult excerpt: " + tools.FirstLine(execOutput) + "\n"
+				_, _ = tools.SaveLesson(lessons, "verified-"+claim, "Verified technique: "+claim,
+					"Use when solving a similar challenge requiring "+tools.FirstLine(execInput)+".", body)
+			}
+		},
 		Cfg: loop.Config{
 			MaxSteps:    maxSteps,
 			Attempts:    investigationAttempts(a.activeCTF),
