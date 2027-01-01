@@ -487,3 +487,72 @@ func TestChatSearchTokenMeasurement(t *testing.T) {
 		}
 	}
 }
+
+func TestChatFailsFastOnQuotaError(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached for model on tokens per day (TPD): Limit 100000, Used 100000."}}`))
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	app := NewApp(config.DefaultConfig(), "", t.TempDir(), NewUI(&buf))
+	p := &model.ClientProvider{Client: &model.Client{URL: srv.URL, Model: "test", MaxRetries: 1}}
+	bus := NewEventBus()
+	bus.StartDispatcher(context.Background(), app.ui.HandleEvent)
+	_, _, err := app.completeChat(context.Background(), p, []model.Msg{{Role: "user", Content: "hi"}}, model.Params{MaxTokens: 64}, bus, false)
+	bus.Close()
+
+	if err == nil {
+		t.Fatal("expected quota error, got nil")
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 call (fail fast on daily quota), got %d", calls)
+	}
+	formatted := app.ui.FormatError(err)
+	if !strings.Contains(formatted, "[QUOTA EXCEEDED]") {
+		t.Fatalf("expected [QUOTA EXCEEDED] message, got %q", formatted)
+	}
+	if strings.Contains(buf.String(), "waiting ") {
+		t.Fatalf("should not wait for provider window on daily quota, got:\n%s", buf.String())
+	}
+}
+
+func TestChatBusyMessageIncludesReason(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		// Fail past model.Client's single retry (calls 1 and 2) so completeChat's
+		// provider-window wait loop executes and emits EvBusy with the reason.
+		if calls <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model is currently experiencing high demand."}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	app := NewApp(config.DefaultConfig(), "", t.TempDir(), NewUI(&buf))
+	p := &model.ClientProvider{Client: &model.Client{URL: srv.URL, Model: "test", MaxRetries: 1}}
+	// Use a 10s wait budget so the single retry succeeds quickly.
+	t.Setenv("OSM_RATE_WAIT_SECONDS", "10")
+	bus := NewEventBus()
+	bus.StartDispatcher(context.Background(), app.ui.HandleEvent)
+	_, answer, err := app.completeChat(context.Background(), p, []model.Msg{{Role: "user", Content: "hi"}}, model.Params{MaxTokens: 64}, bus, false)
+	bus.Close()
+
+	if err != nil {
+		t.Fatalf("expected success after transient 503, got %v", err)
+	}
+	if answer != "hello" {
+		t.Fatalf("answer = %q, want hello", answer)
+	}
+	if !strings.Contains(buf.String(), "high demand") {
+		t.Fatalf("expected busy status to include provider reason, got:\n%s", buf.String())
+	}
+}

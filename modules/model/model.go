@@ -773,6 +773,15 @@ func IsDailyQuotaError(err error) bool {
 	return false
 }
 
+// IsQuotaError reports whether an error indicates permanent quota, billing, or
+// daily limit exhaustion that cannot be waited out within the patience budget.
+func IsQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isQuotaError([]byte(err.Error()))
+}
+
 // isQuotaError returns true when an HTTP 429 body indicates permanent quota/billing exhaustion
 // rather than a transient per-minute or per-day rate limit window, so the client fails fast
 // instead of retrying. This covers daily token/request budgets (TPD/RPD) in addition to the

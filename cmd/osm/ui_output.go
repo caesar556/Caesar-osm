@@ -32,9 +32,13 @@ func (u *UI) FormatError(err error) string {
 	raw := strings.TrimSpace(err.Error())
 	lower := strings.ToLower(raw)
 	switch {
+	case model.IsDailyQuotaError(err):
+		return debugSuffix("[QUOTA EXCEEDED] Daily provider quota reached. Wait for reset or switch providers with /provider.", raw)
 	case strings.Contains(lower, "insufficient_quota") ||
+		strings.Contains(lower, "exceeded your current quota") ||
 		strings.Contains(lower, "quota exceeded") ||
-		strings.Contains(lower, "credit balance"):
+		strings.Contains(lower, "credit balance") ||
+		strings.Contains(lower, "billing hard limit"):
 		return debugSuffix("[CONFIG ERROR] Provider quota exhausted. Check billing or API limits.", raw)
 	case strings.Contains(lower, "thought_signature"):
 		return debugSuffix("[CONFIG ERROR] Gemini thinking mode is incompatible with multi-turn tool calls. Set \"effort\": \"off\" and \"supports_reasoning\": false in your Gemini provider config.", raw)

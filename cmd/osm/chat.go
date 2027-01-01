@@ -518,6 +518,12 @@ func (a *App) completeChat(
 		// not hammer an RPM-limited provider between windows.
 		consecutiveLimits, backoff := 0, 3*time.Second
 		for err != nil && ctx.Err() == nil {
+			// Permanent quota, billing, or daily-limit errors (TPD/RPD) cannot be
+			// waited out inside the per-minute patience budget. Fail fast so the
+			// user sees the real error and can switch providers immediately.
+			if model.IsQuotaError(err) {
+				break
+			}
 			_, _, _, providerWait, hasLimit := model.RateLimitDetails(err)
 			if !hasLimit && !isRateLimitText(err.Error()) && !model.IsTransientUnavailable(err) {
 				break
@@ -545,8 +551,9 @@ func (a *App) completeChat(
 				schema = nil
 				bus.EmitCritical(UIEvent{Kind: EvActivity, Text: "Token window is tight: answering from the gathered results."})
 			}
-			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: fmt.Sprintf("waiting %s for the provider window, then continuing (%s / %s, attempt %d)",
-				wait.Round(time.Second), rateWaited.Round(time.Second), rateBudget.Round(time.Second), consecutiveLimits)})
+			reason := strings.TrimPrefix(strings.Join(strings.Fields(err.Error()), " "), "model server: ")
+			bus.EmitCritical(UIEvent{Kind: EvBusy, Text: fmt.Sprintf("waiting %s (%s/%s, #%d): %s",
+				wait.Round(time.Second), rateWaited.Round(time.Second), rateBudget.Round(time.Second), consecutiveLimits, reason)})
 			select {
 			case <-time.After(wait + time.Duration(rand.Int63n(int64(wait)/5+1))):
 			case <-ctx.Done():

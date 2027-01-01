@@ -42,9 +42,11 @@ func (a *App) CancelActive() bool {
 	}
 	cancel()
 	a.ui.StopActivity()
-	a.ui.Note("Stopping investigation and saving state...")
 	if st != nil {
+		a.ui.Note("Stopping investigation and saving state...")
 		_ = st.Save()
+	} else {
+		a.ui.Note("Request canceled.")
 	}
 	return true
 }
