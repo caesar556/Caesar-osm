@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -171,7 +172,17 @@ func TestNaturalLanguageSingleShotWorkflow(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit code 0, got %d; output:\n%s", code, outBuf.String())
 	}
-	if !strings.Contains(outBuf.String(), "Investigation complete for example.com.") {
+	// Progress lines (── step N ──) can interleave between streamed chunks;
+	// strip them before checking the streamed completion itself.
+	var text strings.Builder
+	for _, line := range strings.Split(outBuf.String(), "\n") {
+		if strings.Contains(line, "step ") && strings.Contains(line, "tokens") {
+			continue
+		}
+		text.WriteString(line)
+		text.WriteByte('\n')
+	}
+	if !strings.Contains(text.String(), "Investigation complete for example.com.") {
 		t.Fatalf("expected streamed completion in output, got:\n%s", outBuf.String())
 	}
 
@@ -204,6 +215,61 @@ func TestInvestigationAttemptsAllowFollowUp(t *testing.T) {
 	}
 	if got := investigationAttempts(true); got != 2 {
 		t.Fatalf("CTF investigation attempts = %d, want 2", got)
+	}
+}
+
+func TestRecapStaysConversationalWithGroundedHistory(t *testing.T) {
+	var calls int
+	var sysPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) > 0 {
+			sysPrompt = req.Messages[0].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Recap: one crawl returned HTTP 200."},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":12}}`)
+	}))
+	defer srv.Close()
+
+	var outBuf bytes.Buffer
+	app := NewApp(evalConfig(srv.URL, true), "", t.TempDir(), NewUI(&outBuf))
+	if err := evalSeedSession(app, "Investigate https://masa-platform-final.web.app", "masa-platform-final.web.app"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		app.mu.Lock()
+		al := app.audit
+		app.mu.Unlock()
+		if al != nil {
+			_ = al.Close()
+		}
+	}()
+	app.state.AddExec("crawl", "GET https://masa-platform-final.web.app/", "HTTP/1.1 200 OK\r\n\r\n<html>", true, "")
+	_ = app.state.Save()
+	before := app.state.Steps()
+
+	exit, _ := app.HandleInput(context.Background(), "give recap about what you done on this target")
+	if exit {
+		t.Fatal("recap should not exit")
+	}
+	if calls != 1 || app.state.Steps() != before {
+		t.Fatalf("recap triggered extra investigation work: calls=%d steps=%d (before %d)\n%s", calls, app.state.Steps(), before, outBuf.String())
+	}
+	if !strings.Contains(sysPrompt, "Recent recorded executions") || !strings.Contains(sysPrompt, "crawl (ran 200)") {
+		t.Fatalf("recap system prompt lacks grounded execution history:\n%s", sysPrompt)
+	}
+	if strings.Contains(outBuf.String(), "No test accounts configured") || strings.Contains(outBuf.String(), "STATUS  unsolved") {
+		t.Fatalf("recap ran autonomous engine instead of chat:\n%s", outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "one crawl returned HTTP 200") {
+		t.Fatalf("expected recap reply in output:\n%s", outBuf.String())
 	}
 }
 

@@ -71,6 +71,10 @@ var (
 
 	explainFindingsRE = regexp.MustCompile(`(?i)\b(?:explain|summarize|summarise|clarify|elaborate|walk\s+me\s+through|break\s+down|detail|details|tell\s+me\s+(?:about|more\s+about)|what\s+does|why\s+did|why\s+is|how\s+did)\b.*\b(?:finding|findings|result|results|verdict|verdicts|evidence|observation|observations|report|scan\s+result|you\s+found|discovered|previous|earlier|last\s+step|last\s+scan|what\s+you\s+found)\b`)
 
+	// recapRE: retrospective questions about work already done, which belong on
+	// the conversational surface even when they mention "this target".
+	recapRE = regexp.MustCompile(`(?i)\b(?:recap|summary\s+of\s+(?:what\s+)?(?:you|we)\s+(?:did|have\s+done)|summar(?:ize|ise|y)\s+what\s+(?:you|we)\s+(?:did|have\s+done|found)|what\s+(?:did|have|has)\s+you\s+(?:do|done|try|tried|test|tested|check|checked|investigate|investigated)|what\s+you\s+did|walk\s+me\s+through\s+what\s+you\s+(?:did|found))\b`)
+
 	continueRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:continue|resume|go\s+on|keep\s+going|proceed|carry\s+on|next|next\s+step|next\s+steps|keep\s+investigating|continue\s+(?:the\s+)?(?:investigation|work|scan|task)|please\s+continue)[.!?]*$`)
 
 	// affirmativeStartRE: an explicit go-ahead for the active session, including
@@ -109,7 +113,10 @@ var (
 		"passive only", "no exploitation", "no exploit",
 	}
 
-	actionRE = regexp.MustCompile(`(?i)\b(?:investigate|scan|enumerate|probe|test|check|exploit|attack|fuzz|crawl|map|brute\s*force|bruteforce|assess|pentest|pen\s*test|pwn|compromise|breach|solve|crack|decompile|disassemble|reverse\s*engineer|unpack|extract\s+(?:the\s+)?flag|run\s+(?:nmap|nuclei|masscan|sqlmap|nikto|ffuf|gobuster|curl|msfconsole)|find\s+(?:vulnerabilities|vulns|bugs|open\s+ports|subdomains|endpoints|the\s+flag)|look\s+for\s+(?:vulnerabilities|vulns|bugs|the\s+flag)|discover\s+(?:hosts|ports|services|endpoints|subdomains)|analyze\s+target|target)\b`)
+	// Note: a bare "target" is deliberately not an action verb. Conversational
+	// recaps and status questions routinely say "this target"; only an explicit
+	// investigative verb should route those to StartInvestigation.
+	actionRE = regexp.MustCompile(`(?i)\b(?:investigate|scan|enumerate|probe|test|check|exploit|attack|fuzz|crawl|map|brute\s*force|bruteforce|assess|pentest|pen\s*test|pwn|compromise|breach|solve|crack|decompile|disassemble|reverse\s*engineer|unpack|extract\s+(?:the\s+)?flag|run\s+(?:nmap|nuclei|masscan|sqlmap|nikto|ffuf|gobuster|curl|msfconsole)|find\s+(?:vulnerabilities|vulns|bugs|open\s+ports|subdomains|endpoints|the\s+flag)|look\s+for\s+(?:vulnerabilities|vulns|bugs|the\s+flag)|discover\s+(?:hosts|ports|services|endpoints|subdomains)|analyze\s+target)\b`)
 
 	// Local CTF / challenge solving requests: route to the /ctf workflow so
 	// the autonomous investigation runs in the local file sandbox instead of
@@ -278,7 +285,7 @@ func Classify(input string, ctx Context) Result {
 	if reportRE.MatchString(s) {
 		return Result{Kind: KindReport, Confidence: 0.94, Constraints: cons, Reason: "report request"}
 	}
-	if explainFindingsRE.MatchString(s) {
+	if explainFindingsRE.MatchString(s) || recapRE.MatchString(s) {
 		kind := KindExplainFindings
 		if !ctx.ActiveSession && !ctx.HasFindings {
 			kind = KindQuestion // no prior findings to reference

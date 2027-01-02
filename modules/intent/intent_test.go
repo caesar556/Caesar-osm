@@ -134,6 +134,35 @@ func TestClassifyActiveSessionFollowUps(t *testing.T) {
 	}
 }
 
+// Mentioning "this target" in a recap or status question is conversational,
+// not a new autonomous investigation instruction.
+func TestClassifyRecapsMentioningTarget(t *testing.T) {
+	active := Context{ActiveSession: true}
+	for _, input := range []string{
+		"give recap about what you done on this target",
+		"summarize what you did on this target",
+		"what did you do on this target?",
+		"recap on this target",
+	} {
+		got := Classify(input, active)
+		if got.Kind != KindExplainFindings {
+			t.Errorf("Classify(%q, active).Kind = %q (reason=%q), want %q", input, got.Kind, got.Reason, KindExplainFindings)
+		}
+		if LooksLikeActiveFollowUp(input) {
+			t.Errorf("Classify(%q): recap should not look like an investigative action", input)
+		}
+	}
+	for _, input := range []string{"check the target for open ports", "scan this target", "analyze target example.com"} {
+		got := Classify(input, active)
+		if got.Kind != KindInvestigation {
+			t.Errorf("Classify(%q, active).Kind = %q, want %q", input, got.Kind, KindInvestigation)
+		}
+	}
+	if got := Classify("give recap about what you done on this target", Context{}); got.Kind != KindQuestion {
+		t.Errorf("recap without a session should be conversational, got %q", got.Kind)
+	}
+}
+
 func TestClassifyMissingTargetSupersedes(t *testing.T) {
 	res := Classify("scan for open ports", Context{})
 	if res.Kind != KindInvestigation || !res.NeedsClarification {
