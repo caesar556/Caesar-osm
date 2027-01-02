@@ -291,6 +291,18 @@ func VerifyFlags(
 
 		v := Check(f, proof, printedIn)
 
+		// Keygen/crackme exception: when the challenge binary takes the secret
+		// serial as argv and prints flag{<serial>}, Check() flags the run as
+		// "typed" because the inner value appears in o.Args. Accept a direct
+		// execution of the challenge binary itself when it prints the wrapped
+		// flag literal that was NOT present in the command input/args.
+		if !v.OK && challenge != "" &&
+			(strings.Contains(v.Reason, "typed it into") || strings.Contains(v.Reason, "after you typed")) {
+			if kv, ok := verifyKeygenBinaryRun(f, proof, challenge); ok {
+				v = kv
+			}
+		}
+
 		// A script that prints a candidate labeled as a guess is not proof,
 		// even when the literal is absent from the short display input.
 		if v.OK && v.ExecID != "" {
@@ -328,6 +340,74 @@ func VerifyFlags(
 	}
 
 	return vs
+}
+
+// verifyKeygenBinaryRun accepts a direct execution of the local challenge
+// binary that prints a wrapped flag literal whose wrapper does NOT appear in
+// the command input/args. This handles keygen/crackme challenges where the
+// valid serial passed as argv is also the flag body, without relaxing the
+// anti-guess rule for echo/printf/python or web/pwn commands.
+func verifyKeygenBinaryRun(claim string, proof []Obs, challenge string) (Verdict, bool) {
+	ch := strings.TrimRight(strings.TrimSpace(challenge), "/")
+	if ch == "" {
+		return Verdict{}, false
+	}
+	for _, o := range proof {
+		if !o.Ran || o.Blocked {
+			continue
+		}
+		tool := strings.ToLower(strings.TrimSpace(o.Tool))
+		if tool != "run_shell" && tool != "os_exec" {
+			continue
+		}
+		if !printedIn(o.Out, claim) || isSelfAuthoredGuess(o.Out) {
+			continue
+		}
+		if strings.Contains(o.Input, claim) || strings.Contains(o.Args, claim) {
+			continue
+		}
+		if !commandInvokesChallenge(o.Input, ch) {
+			continue
+		}
+		return Verdict{
+			Claim:  claim,
+			OK:     true,
+			ExecID: o.ID,
+		}, true
+	}
+	return Verdict{}, false
+}
+
+// commandInvokesChallenge reports whether a shell command directly executes
+// the challenge binary (or a binary inside the challenge directory), allowing
+// a leading "cd <challenge> && ./binary" form but rejecting wrappers such as
+// echo, printf, cat, grep, python, or arbitrary pipelines.
+func commandInvokesChallenge(cmd, challenge string) bool {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "|") || strings.Contains(s, ";") || strings.Contains(s, "||") {
+		return false
+	}
+	if idx := strings.Index(s, "&&"); idx >= 0 {
+		prefix := strings.TrimSpace(s[:idx])
+		rest := strings.TrimSpace(s[idx+2:])
+		if !strings.HasPrefix(prefix, "cd ") {
+			return false
+		}
+		dir := strings.Trim(strings.TrimSpace(strings.TrimPrefix(prefix, "cd ")), `"'`)
+		if dir != challenge && !strings.HasPrefix(dir, challenge+"/") {
+			return false
+		}
+		if strings.Contains(rest, "&&") {
+			return false
+		}
+		return strings.HasPrefix(rest, "./") || strings.HasPrefix(rest, challenge+"/")
+	}
+	// Direct invocation: /path/to/challenge or /path/to/challenge/bin
+	first := strings.Trim(strings.Fields(s)[0], `"'`)
+	return first == challenge || strings.HasPrefix(first, challenge+"/")
 }
 
 // VerifiedFlagProvenance reports whether a flag claim was derived rather than

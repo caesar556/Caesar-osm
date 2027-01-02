@@ -171,7 +171,7 @@ var (
 	supFindRoot   = regexp.MustCompile(`\bfind\s+/(\s|$)`)
 	// Install/tool-probing commands that can burn an entire step budget offline.
 	supInstallCmd = regexp.MustCompile(`(?i)\b(apt(?:-get)?\s+install|pip3?\s+install|pipx\s+install|go\s+install|dotnet\s+tool\s+install|gh\s+release\s+download|which\s+(?:de4dot|ilspycmd|r2|rizin|ghidra))\b|"action"\s*:\s*"ensure"|"name"\s*:\s*"(?:ilspycmd|de4dot|wine|monodis|ghidra|rizin|radare2)"`)
-	supGoalFlag   = regexp.MustCompile(`flag\{[A-Za-z0-9_+\-]{3,}\}`)
+	supGoalFlag   = regexp.MustCompile(`flag\{[^\s{}'"]{3,100}\}`)
 	supDevnull    = regexp.MustCompile(`\s*2>\s*/dev/null`)
 	supHeadTail   = regexp.MustCompile(`\s*\|\s*(?:head|tail)(?:\s+-n?\s*\d+)?\s*($|[;|&])`)
 	supEchoEnd    = regexp.MustCompile(`\s*;\s*echo\s*$`)
