@@ -61,6 +61,9 @@ func (t *Tools) Offer(ctx context.Context, task string) string {
 	if s := t.offerProofs(ctx, task); s != "" {
 		how = append(how, s)
 	}
+	if s := t.offerWebAnalysis(ctx, task); s != "" {
+		how = append(how, s)
+	}
 	if s := t.OfferSkills(task); s != "" {
 		how = append(how, "[selected playbook]\n"+s)
 	}
@@ -79,6 +82,20 @@ func (t *Tools) offerProofs(ctx context.Context, task string) string {
 		"from the address or send as one. Try each of those at once with prove_xss or prove_callback, then form fields and stored text " +
 		"that come back in a page, and requests that take an address, a file to import or XML. Trying is quicker than reading source: " +
 		"read it only when a proof fails and you need to know why. Only PROVEN counts."
+}
+
+// webAnalysisTalk: web/SPA/Firebase/API-key/exploitation tasks that need
+// static JS analysis and non-destructive verification tools rather than only
+// the classic browser proof playbooks.
+var webAnalysisTalk = regexp.MustCompile(`(?i)\b(firebase|firestore|firebaseConfig|spa|single[- ]page|localstorage|sessionstorage|workers\.dev|cloud\s+function|api\s*key|secret\s+key|hardcoded|client[- ]side|exploit|verify|prove\s+access)\b`)
+
+func (t *Tools) offerWebAnalysis(_ context.Context, task string) string {
+	if t.Extra == nil || t.Extra.ReconDir == "" || !t.Box.Net || !webAnalysisTalk.MatchString(task) {
+		return ""
+	}
+	return "For web/SPA/Firebase targets: read the start HTML and its inline and linked JS with request_as (static JS analysis runs automatically). " +
+		"Report Firebase/Worker/Firestore backends as scope expansion candidates for the user to approve with /scope; never request them while out of scope. " +
+		"Check client-side guards, localStorage/sessionStorage keys, and API key leaks, then verify each hypothesis with scoped tools and load the matching playbook (api-key-leaks, idor, headless-browser)."
 }
 
 func number() int64 {
@@ -194,9 +211,13 @@ func (t *Tools) changed(rawURL, body string) {
 	t.shared().sentMu.Unlock()
 }
 
+// browserLookup is a var so tests can simulate NO_BROWSER_FOUND without
+// changing the host's PATH.
+var browserLookup = exec.LookPath
+
 func Browser() (string, error) {
 	for _, b := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser"} {
-		if p, err := exec.LookPath(b); err == nil {
+		if p, err := browserLookup(b); err == nil {
 			return p, nil
 		}
 	}

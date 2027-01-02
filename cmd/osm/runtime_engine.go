@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,6 +277,14 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	if _, err := t.EnableOSEngine(); err != nil {
 		a.ui.Warn("OS execution tools are unavailable: " + err.Error())
 	}
+	if !fileOnlyMode {
+		if _, err := tools.Browser(); err != nil {
+			a.ui.Warn("Browser crawl unavailable (no Chrome/Chromium in PATH): using static HTML/JS crawl fallback.")
+		}
+		if len(accounts) == 0 {
+			a.ui.Warn("No test accounts configured: prove_access and prove_change are unavailable; add accounts with /accounts to enable auth/authz proofs.")
+		}
+	}
 	// Dynamic, task-driven tool management and bounded web recovery. Registered
 	// on the existing ToolRegistry; the agent chooses tools per task rather than
 	// loading a fixed bundle every session.
@@ -391,6 +400,35 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			Reason:    "Local CTF challenge: capture the flag from the challenge artifacts.",
 		})
 		st.SetCoverage(cov.Cells())
+	} else if pol != nil && !pol.Scope().Empty() {
+		// Web investigations need a baseline coverage grid so coverage_assess
+		// has real cells to enforce and the planner has candidates to rank.
+		asset := domain
+		if asset == "" {
+			asset = st.Scope()
+		}
+		endpoint := "/"
+		if u, err := url.Parse(asset); err == nil && u.Host != "" {
+			asset, endpoint = u.Host, "/"
+		}
+		asset = strings.TrimRight(asset, "/")
+		if asset != "" {
+			for _, seed := range []struct {
+				cls, reason string
+				priority    float64
+			}{
+				{"js-secrets", "Extract and statically analyze HTML, inline scripts, and JS bundles for API endpoints, firebaseConfig, secrets, and storage keys.", 0.90},
+				{"api-endpoints", "Enumerate API, Worker, Cloud Function, and Firebase/Firestore endpoints exposed by the web app and its scripts.", 0.88},
+				{"auth-authz", "Check authentication and authorization on discovered endpoints, including Firestore/RTDB access controls.", 0.85},
+				{"client-side-storage", "Inspect localStorage/sessionStorage guards and client-side authorization logic for bypasses.", 0.80},
+			} {
+				cov.Upsert(coverage.CoverageCell{
+					Asset: asset, Endpoint: endpoint, VulnClass: seed.cls,
+					Priority: seed.priority, Reason: seed.reason,
+				})
+			}
+			st.SetCoverage(cov.Cells())
+		}
 	}
 	g.LoadSnapshot(st.Graph())
 	var canonicalSink events.Sink
@@ -453,6 +491,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			Inbox:       a.drainInbox,
 		},
 	}
+	eng.Planner = &coveragePlanner{state: st, cov: cov, graph: g}
 	eng.RestoreCoverage()
 	eng.SyncGraph()
 	eng.SetFailureMemory(failMem)
@@ -481,8 +520,7 @@ func pathDirectories(pathValue string) []string {
 }
 
 func investigationAttempts(ctf bool) int {
-	if ctf {
-		return 2
-	}
-	return 1
+	// Both CTF and web runs may need a follow-up attempt when the first one
+	// stops prematurely; Run() only retries web runs with open coverage.
+	return 2
 }

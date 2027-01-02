@@ -78,7 +78,7 @@ func (t *Tools) accountSchemas() []string {
 	names := t.accountNames()
 	switch {
 	case t.Box.Net && len(names) == 0 && t.Extra.Look:
-		return append(crawlSchema(anonymous), `{"type": "function", "function": {"name": "request_as", "description": "Send a GET request. On a page, osm also lists the addresses in its scripts. {common} at its end tries the usual unlinked staff lists: /api/{common}.", "parameters": {"type": "object", "properties": {"account": {"type": "string", "enum": ["anonymous"]}, "method": {"type": "string", "enum": ["GET"]}, "url": {"type": "string"}}, "required": ["account", "method", "url"]}}}`)
+		return append(crawlSchema(anonymous), `{"type": "function", "function": {"name": "request_as", "description": "Send a non-destructive GET request as anonymous. On a page, osm also lists the addresses in its scripts and runs static JS/API/Firebase analysis. {common} at its end tries the usual unlinked staff lists: /api/{common}. No test accounts are configured, so prove_access and prove_change are unavailable; ask the user to add test accounts with /accounts to enable auth/authz verification. Only GET and HEAD are allowed without accounts; scope still applies to every request.", "parameters": {"type": "object", "properties": {"account": {"type": "string", "enum": ["anonymous"]}, "method": {"type": "string", "enum": ["GET", "HEAD"]}, "url": {"type": "string"}}, "required": ["account", "method", "url"]}}}`)
 	case !t.Box.Net || len(names) == 0:
 		return nil
 	}

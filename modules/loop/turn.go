@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -80,8 +81,13 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 	e.crewMu.Unlock()
 	woken := 0
 	defer func() { e.stopHelpers(first) }()
-	from, told := len(st.Log()), false
-	report := func() bool { return look || !e.Cfg.Helper && investigated(st.Log()[from:]) >= reconCalls }
+	from, told, coverageNudges := len(st.Log()), false, 0
+	// Web runs with a coverage grid must still write a report when the step
+	// budget runs out, even without narrow recon_* calls.
+	report := func() bool {
+		return look || e.Cfg.NoFlagCheck && e.CoverageMatrix != nil && !e.Cfg.Helper ||
+			!e.Cfg.Helper && investigated(st.Log()[from:]) >= reconCalls
+	}
 	last := func() {
 		final, told = true, true
 		sup.Close()
@@ -492,9 +498,25 @@ func (e *Engine) Turn(ctx context.Context, msgs []model.Msg) (out []model.Msg, a
 				}
 				continue
 			}
-			if log := st.Log(); !e.Cfg.Helper && !told && len(e.Tools.Stopped()) == 0 && e.hunted(log[from:]) {
-				told = true
-				if r := e.openWork(log[from:]); r != "" {
+			coveragePush := ""
+			if coverageNudges < 1 && e.Cfg.MaxSteps-step > 2 {
+				coveragePush = e.openCoverageWork()
+			}
+			if log := st.Log(); !e.Cfg.Helper && len(e.Tools.Stopped()) == 0 &&
+				(!told && e.hunted(log[from:]) || coveragePush != "" && webHunted(log[from:])) {
+				if coveragePush == "" {
+					told = true
+				} else {
+					coverageNudges++
+					told = true
+				}
+				r := e.openWork(log[from:])
+				if r == "" {
+					r = coveragePush
+				} else if coveragePush != "" {
+					r += "\n\n" + coveragePush
+				}
+				if r != "" {
 					e.Gate(m.Content, st.Task())
 					e.note("[agent] not finished: something worth a look is still open")
 					msgs = append(msgs, model.Msg{Role: "user", Content: r})
@@ -612,6 +634,45 @@ func (e *Engine) hunted(execs []blackboard.Exec) bool {
 	return n >= huntCalls
 }
 
+// webHunted reports whether an attempt actually interacted with the target
+// through HTTP, shell, or scan tools. It is used for coverage push-back on web
+// runs that do not use the narrow recon_*/request_as/prove_* family.
+func webHunted(execs []blackboard.Exec) bool {
+	for _, x := range execs {
+		if !x.Ran {
+			continue
+		}
+		switch x.Tool {
+		case "http_request", "os_exec", "run_shell", "curl", "crawl", "request_as", "exploit_attempt", "nuclei":
+			return true
+		}
+	}
+	return false
+}
+
+// openCoverageWork returns a bounded push-back when a non-flag investigation
+// wants to stop with no accepted findings while coverage cells remain open.
+// It never invents evidence or bypasses scope/step limits.
+func (e *Engine) openCoverageWork() string {
+	if e == nil || e.State == nil || e.CoverageMatrix == nil || !e.Cfg.NoFlagCheck {
+		return ""
+	}
+	if slices.ContainsFunc(e.State.Findings(), func(v evidence.Verdict) bool { return v.OK }) {
+		return ""
+	}
+	cells := e.CoverageMatrix.RankedCandidates("", 3)
+	if len(cells) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[osm] Stopping with no accepted findings while these coverage cells are still open:\n")
+	for _, c := range cells {
+		fmt.Fprintf(&b, "  - %s | %s | %s (%s)\n", c.Asset, c.Endpoint, c.VulnClass, c.Status)
+	}
+	b.WriteString("Test the highest-priority cell with the tools, or record it with coverage_assess backed by execution evidence, before writing your final answer.")
+	return b.String()
+}
+
 // phaseDropped lists tools whose schemas are withheld while the investigation
 // is still in its recon phase: heavy exploitation and scanner surfaces that no
 // call has used yet. They stay one `load` away, and the first call of that
@@ -666,9 +727,42 @@ func (e *Engine) Schema() json.RawMessage {
 	return json.RawMessage(base + "]")
 }
 
-// phaseDrop is nil once the investigation left its recon phase.
+// exploitTaskRE detects tasks that ask for exploitation or verification, where
+// withholding exploit/verification tools would strand the model in recon.
+var exploitTaskRE = regexp.MustCompile(`(?i)\b(exploit|verify|prove|validate|attack|pentest|pen[- ]test|pwn|breach|compromise|payload)\b`)
+
+// exploitPhaseNeeded reports whether the task or the Blackboard's open
+// hypotheses call for exploitation/verification tools to be visible now.
+func (e *Engine) exploitPhaseNeeded() bool {
+	if e == nil || e.State == nil {
+		return false
+	}
+	if exploitTaskRE.MatchString(e.State.Task()) {
+		return true
+	}
+	return e.hasOpenHypothesis()
+}
+
+// hasOpenHypothesis reports whether the Blackboard holds an unclosed hypothesis
+// that still needs verification.
+func (e *Engine) hasOpenHypothesis() bool {
+	if e == nil || e.State == nil {
+		return false
+	}
+	for _, h := range e.State.Hypotheses() {
+		st := strings.ToLower(strings.TrimSpace(h.Status))
+		if st != blackboard.HypothesisConfirmed && st != blackboard.HypothesisRejected &&
+			st != "closed" && st != "disproved" && st != "false" {
+			return true
+		}
+	}
+	return false
+}
+
+// phaseDrop is nil once the investigation left its recon phase or the task
+// asks for exploitation/verification.
 func (e *Engine) phaseDrop() map[string]bool {
-	if e.phaseExploitStarted() {
+	if e.phaseExploitStarted() || e.exploitPhaseNeeded() {
 		return nil
 	}
 	return phaseDropped

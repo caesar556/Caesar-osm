@@ -54,9 +54,35 @@ func describe(f *os.File) string {
 	return first
 }
 
-// playbookList: the playbooks for load's description: their names, or past 30 only how many.
+// domainPlaybookTags surfaces web/API/Firebase/secret playbooks even when the
+// total playbook set is large, so the model can see the relevant names in load's
+// description without loading the entire catalog.
+var domainPlaybookTags = []string{
+	"firebase", "firestore", "spa", "api", "secret", "key", "token", "storage",
+	"localstorage", "idor", "oauth", "jwt", "cors", "xss", "ssrf", "graphql",
+	"browser", "auth", "access", "cloud", "worker", "web", "javascript",
+}
+
+// playbookList: the playbooks for load's description. Past 30, surface the
+// domain-tagged names plus the total count instead of hiding every name.
 func playbookList(sk []Skill) string {
 	if len(sk) > 30 {
+		var tagged []string
+		for _, s := range sk {
+			low := strings.ToLower(s.Name + " " + s.Desc)
+			for _, tag := range domainPlaybookTags {
+				if strings.Contains(low, tag) {
+					tagged = append(tagged, s.Name)
+					break
+				}
+			}
+		}
+		if len(tagged) > 0 {
+			if len(tagged) > 24 {
+				tagged = append(tagged[:24], "…")
+			}
+			return fmt.Sprintf(" Playbooks: %d (domain-relevant: %s; load \"playbooks\" lists them all).", len(sk), strings.Join(tagged, ", "))
+		}
 		return fmt.Sprintf(" Playbooks: %d (load \"playbooks\" lists them).", len(sk))
 	}
 	var n []string

@@ -114,6 +114,13 @@ func (a *App) StartChatWithIntent(ctx context.Context, input string, cls intent.
 
 	sys := a.buildConversationSystem(cls)
 	a.mu.Lock()
+	activeSession := a.state != nil
+	a.mu.Unlock()
+	if activeSession && intent.LooksLikeActiveFollowUp(input) &&
+		(cls.Kind == intent.KindSmalltalk || cls.Kind == intent.KindQuestion || cls.Kind == intent.KindClarification) {
+		a.ui.Warn("This reply stays in chat with no target tools attached. Reply with \"continue\" or \"yes start\" to resume the active investigation.")
+	}
+	a.mu.Lock()
 	if len(a.chatMsgs) == 0 || a.chatMsgs[0].Role != "system" {
 		a.chatMsgs = append([]model.Msg{{Role: "system", Content: sys}}, a.chatMsgs...)
 	} else {

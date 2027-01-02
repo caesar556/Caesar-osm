@@ -360,6 +360,20 @@ func (a *App) HandleInput(ctx context.Context, input string) (exit bool, code in
 		return false, 0
 	}
 
+	// An action-like follow-up misclassified as smalltalk while a session is
+	// active must resume the investigation rather than be answered by tool-less
+	// chat. Informational questions stay in chat (where chat.go warns if the
+	// message looks like an active follow-up).
+	if cls.Kind == intent.KindSmalltalk && !cls.Constraints.NoTools {
+		a.mu.Lock()
+		hasSession := a.state != nil
+		a.mu.Unlock()
+		if hasSession && intent.LooksLikeActiveFollowUp(input) {
+			a.StartInvestigation(ctx, input, "")
+			return false, 0
+		}
+	}
+
 	// Conversational and informational turns never start an investigation,
 	// even when a session is active or a scope is pending.
 	switch cls.Kind {

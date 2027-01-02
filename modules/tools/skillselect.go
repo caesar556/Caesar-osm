@@ -36,6 +36,16 @@ var skillSignals = []struct {
 	{"exploit-development", []string{"exploit", "shellcode", "rop", "payload"}},
 	{"fuzzing", []string{"fuzz", "ffuf", "gobuster", "wfuzz", "brute", "wordlist"}},
 	{"recon-code", []string{"source code", "github", "repo", "csproj", "program.cs"}},
+	// Web/SPA/Firebase/API-key discovery signals.
+	{"api-key-leaks", []string{"firebase", "firestore", "api key", "api_key", "apikey", "hardcoded secret", "secret key", "access token", "credential", "firebaseConfig", "workers.dev"}},
+	{"headless-browser", []string{"spa", "single-page", "browser", "chromium", "crawl", "js bundle", "javascript", "localstorage", "sessionstorage", "client-side"}},
+	{"idor", []string{"idor", "authz", "authorization", "access control", "firestore rules", "firebase rules", "object id", "user id"}},
+	{"cors-misconfiguration", []string{"cors", "cross-origin", "access-control-allow-origin"}},
+	{"jwt", []string{"jwt", "json web token", "token signing"}},
+	{"oauth", []string{"oauth", "openid", "id_token"}},
+	{"graphql", []string{"graphql", "introspection"}},
+	{"ssrf", []string{"ssrf", "server-side request"}},
+	{"xss", []string{"xss", "cross-site scripting"}},
 }
 
 var signalWords = regexp.MustCompile(`[a-zA-Z0-9._+-]{2,}`)

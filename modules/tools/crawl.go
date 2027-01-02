@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,9 +36,56 @@ const bulkRate = 15
 
 func crawlSchema(who string) []string {
 	if _, err := Browser(); err != nil {
-		return nil
+		// No Chromium in PATH: still offer a read-only static crawl so route
+		// and JS-bundle discovery is not silently dropped from the schema.
+		return []string{`{"type": "function", "function": {"name": "crawl", "description": "Static crawl fallback (Chrome/Chromium is not installed, so no real browser is available). Fetch the start HTML page as account (` + who + `), list its in-scope links, extract API/Worker/Cloud Function addresses and static JS findings from inline and linked scripts, and report cross-origin backends as scope expansion candidates. It only reads. Pass the full absolute http(s) start URL copied from the in-scope target; do not pass a relative path.", "parameters": {"type": "object", "properties": {"account": {"type": "string"}, "url": {"type": "string", "description": "Full absolute http(s) URL, including host and port; never a relative path"}}, "required": ["account", "url"]}}}`}
 	}
 	return []string{`{"type": "function", "function": {"name": "crawl", "description": "Open the app in a real browser, logged in as account (` + who + `), follow its links (up to ` + fmt.Sprint(crawlPages) + ` pages) and list every address its pages and scripts ask for, with forms. It only reads. Call it once early in a hunt, with the full absolute http(s) start URL copied from the in-scope target; do not pass a relative path. For a target with many in-scope hosts, pass targets instead: a bulk crawl (katana) of the whole list at once, endpoints summarized and saved to a file, one call instead of one crawl per host.", "parameters": {"type": "object", "properties": {"account": {"type": "string"}, "url": {"type": "string", "description": "Full absolute http(s) URL, including host and port; never a relative path"}, "targets": {"type": "string", "description": "Bulk mode: a list file such as ~/recon-targets.txt, or hosts and full URLs with spaces between. Only in-scope hosts are crawled; leave url empty"}}, "required": ["account"]}}}`}
+}
+
+var hrefRE = regexp.MustCompile(`(?i)<a[^>]+href=["']?([^"' >#]+)`)
+
+// crawlStatic is the non-browser fallback when Chromium is unavailable: it
+// reads the start page, lists its links, and runs the same script/API/static JS
+// analysis the browser crawl would trigger. It never requests out-of-scope URLs.
+func (t *Tools) crawlStatic(ctx context.Context, name, rawURL string, browserErr error) Result {
+	in := "GET " + rawURL + " as " + name + ", static crawl (no browser)"
+	a, err := t.login(name, rawURL)
+	if err != nil {
+		return Result{Input: in, Blocked: err.Error(), Out: "(not run: " + err.Error() + ")"}
+	}
+	if r, ok := t.allowed(ctx, "crawl", in); !ok {
+		return r
+	}
+	start := time.Now()
+	page, code := t.fetch(ctx, a, "GET", rawURL, "")
+	if code != 0 || !strings.HasPrefix(status(page), "2") {
+		return Result{Input: in, Ran: true, Exit: code, Took: time.Since(start),
+			Out: "Static crawl fallback (" + browserErr.Error() + "): the start page did not answer: " + t.Box.Limit(page, 0)}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Static crawl fallback (%v): no real browser is installed; read the start page and its scripts instead.\n", browserErr)
+	b.WriteString("Start page: " + rawURL + " HTTP " + status(page) + "\n")
+	base, err := url.Parse(rawURL)
+	var links []string
+	if err == nil {
+		for _, m := range hrefRE.FindAllStringSubmatch(bodyOf(page), -1) {
+			u, perr := base.Parse(m[1])
+			if perr != nil || strings.HasPrefix(u.String(), "data:") || strings.HasPrefix(u.String(), "javascript:") {
+				continue
+			}
+			links = uniqueLimited(links, u.String(), 40)
+		}
+	}
+	for _, l := range links {
+		if t.CurrentScope().CheckURL(l) == nil {
+			b.WriteString("  link (in scope): " + l + "\n")
+		} else {
+			b.WriteString("  link (out of scope, not requested): " + l + "\n")
+		}
+	}
+	b.WriteString(t.scripts(ctx, rawURL, page))
+	return Result{Input: in, Ran: true, Exit: code, Took: time.Since(start), Out: t.Box.Limit(b.String(), 0)}
 }
 
 // crawlOpts: what browser.py needs to open pages and only read.
@@ -67,7 +115,7 @@ func (t *Tools) crawl(ctx context.Context, name, rawURL, targets string) Result 
 	}
 	chrome, err := Browser()
 	if err != nil {
-		return t.refuse(in, err.Error())
+		return t.crawlStatic(ctx, name, rawURL, err)
 	}
 	if r, ok := t.allowed(ctx, "crawl", in); !ok {
 		return r

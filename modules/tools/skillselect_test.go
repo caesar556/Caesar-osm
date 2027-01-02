@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,33 @@ func TestSelectSkillsMatchesChallengeCategory(t *testing.T) {
 	res := tool.load(context.Background(), "ctf-revers")
 	if !strings.Contains(res.Out, "resolved") || !strings.Contains(res.Out, "Step one") {
 		t.Fatalf("fuzzy skill load failed: %s", res.Out)
+	}
+}
+
+func TestWebPlaybooksAreDiscoverableWithManySkills(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"api-key-leaks", "headless-browser", "idor", "cors-misconfiguration"} {
+		addSkill(t, dir, name, "---\ndescription: "+name+" web playbook.\n---\nUse for web application checks.\n")
+	}
+	for i := 0; i < 40; i++ {
+		addSkill(t, dir, fmt.Sprintf("extra-%02d", i), "---\ndescription: unrelated playbook.\n---\nMisc.\n")
+	}
+	tool := &Tools{Extra: &Extra{Skills: dir}}
+	schema := string(tool.Schema())
+	for _, name := range []string{"api-key-leaks", "headless-browser", "idor"} {
+		if !strings.Contains(schema, name) {
+			t.Errorf("load description hides domain playbook %q", name)
+		}
+	}
+	matches := tool.SelectSkills("Investigate Firebase firestore rules, localStorage guards and exposed API keys in a SPA", 4)
+	got := map[string]bool{}
+	for _, m := range matches {
+		got[m.Name] = true
+	}
+	for _, want := range []string{"api-key-leaks", "headless-browser", "idor"} {
+		if !got[want] {
+			t.Errorf("web/Firebase signals did not select %q (got %+v)", want, matches)
+		}
 	}
 }
 

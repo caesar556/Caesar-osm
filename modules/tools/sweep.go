@@ -38,7 +38,9 @@ var (
 	inlineRE = regexp.MustCompile(`base64,[A-Za-z0-9+/=]+`)             // pictures: random text full of slashes
 	// a path in a page, a script or an answer; only those with an api-like part count
 	pathRE  = regexp.MustCompile(`(?:https?://[\w.:-]+)?/?[A-Za-z_][\w-]*(?:/(?:[\w.-]|\$?\{[\w.]+\}|<\w+>|:\w+)+)+`)
-	apiRE   = regexp.MustCompile(`(^|/)(api|rest|graphql|v\d+)(/|$)`)
+	apiRE   = regexp.MustCompile(`(?i)(^|/)(api|rest|graphql|v\d+|functions|firestore|identitytoolkit)(/|$)|\.workers\.dev|\.firebaseio\.com|\.cloudfunctions\.net|\.appspot\.com`)
+	// fetch/axios calls name endpoints even when they have no api-like prefix.
+	callPathRE = regexp.MustCompile("(?i)\\b(?:fetch|axios\\.(?:get|post|put|patch|delete))\\s*\\(\\s*[\"'`](/[^\"'\\s`]{1,160})[\"'`]")
 	assetRE = regexp.MustCompile(`(?i)\.(js|css|map|png|jpe?g|svg|gif|ico|woff2?|html?|py|txt|md)$`)
 	// headers that say nothing about the app
 	dullRE = regexp.MustCompile(`(?i)^(date|connection|keep-alive|transfer-encoding|content-length|vary|etag|age|expires|pragma|cache-control|accept-ranges|last-modified|strict-transport-security|referrer-policy|permissions-policy|x-frame-options|x-content-type-options|x-xss-protection|x-dns-prefetch-control|x-download-options|x-permitted-cross-domain-policies|cross-origin-\S+|origin-agent-cluster|feature-policy|x-recruiting):`)
@@ -50,6 +52,12 @@ func APIPaths(s string) []string {
 	var out []string
 	for _, p := range pathRE.FindAllString(s, -1) {
 		if !seen[p] && apiRE.MatchString(p) && !assetRE.MatchString(p) {
+			seen[p], out = true, append(out, p)
+		}
+	}
+	for _, m := range callPathRE.FindAllStringSubmatch(s, -1) {
+		p := m[1]
+		if !seen[p] && !assetRE.MatchString(p) {
 			seen[p], out = true, append(out, p)
 		}
 	}

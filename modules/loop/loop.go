@@ -557,6 +557,13 @@ func (e *Engine) Run(ctx context.Context) (string, error) {
 		if stop != "" || st.Attempt() >= e.Cfg.Attempts {
 			return e.finish("unsolved", stop)
 		}
+		// Non-flag web runs get a follow-up attempt only when there are open
+		// coverage cells or hypotheses: a completed investigation that
+		// legitimately found nothing must not rerun from scratch.
+		if e.Cfg.NoFlagCheck && e.CoverageMatrix != nil &&
+			(len(st.Execs()) == 0 || e.openCoverageWork() == "" && !e.hasOpenHypothesis()) {
+			return e.finish("unsolved", stop)
+		}
 		st.SetAttempt(st.Attempt() + 1)
 		e.sup().NewAttempt()
 		e.ResetAttemptState()
@@ -616,7 +623,9 @@ func cleanReason(s string) string {
 var flagName = regexp.MustCompile(`^([A-Z0-9_]+|(?i:\w*(flag|ctf)\w*))\{`)
 
 // technicalClaimRE extracts verifiable technical claims from the model's answer.
-var technicalClaimRE = regexp.MustCompile(`(?i)\b(port\s+\d+|CVE-\d{4}-\d{4,}|sql\s+injection|xss|command\s+injection|rce|auth\s+bypass|xxe|path\s+traversal|etc/passwd|/etc/shadow|remote\s+code\s+execution)\b`)
+// Web/SPA/Firebase findings use different vocabulary than classic CTF exploits,
+// so those claim families are included here rather than skipped by the gate.
+var technicalClaimRE = regexp.MustCompile(`(?i)\b(port\s+\d+|CVE-\d{4}-\d{4,}|sql\s+injection|xss|command\s+injection|rce|auth\s+bypass|xxe|path\s+traversal|etc/passwd|/etc/shadow|remote\s+code\s+execution|firestore\s+(?:security\s+)?rules|firebase\s+(?:config|api\s*key|misconfiguration|rules)|exposed\s+(?:api\s*key|secret|token|credential)|api\s*key\s*(?:leak|leaked|exposure|exposed)|hardcoded\s+(?:secret|key|token|credential)|client[- ]side\s+(?:auth|authorization|filtering|guard|check)\s*bypass|localstorage|sessionstorage|idor|insecure\s+direct\s+object\s+reference|open\s+(?:read|write)\s+(?:access|rule)|missing\s+(?:auth|authorization|access\s+control)|broken\s+access\s+control|privilege\s+escalation|csrf|open\s+redirect|feature\s+flag\s+tamper|cross[- ]origin\s+worker)\b`)
 
 // extractTechnicalClaims finds non-flag technical assertions in the answer that can be
 // verified against logged tool output.

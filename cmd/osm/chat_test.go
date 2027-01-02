@@ -198,9 +198,9 @@ func TestPathDirectoriesKeepsOnlyExistingDirectories(t *testing.T) {
 	}
 }
 
-func TestInvestigationAttemptsRetryOnlyForCTF(t *testing.T) {
-	if got := investigationAttempts(false); got != 1 {
-		t.Fatalf("ordinary investigation attempts = %d, want 1", got)
+func TestInvestigationAttemptsAllowFollowUp(t *testing.T) {
+	if got := investigationAttempts(false); got != 2 {
+		t.Fatalf("web investigation attempts = %d, want 2", got)
 	}
 	if got := investigationAttempts(true); got != 2 {
 		t.Fatalf("CTF investigation attempts = %d, want 2", got)

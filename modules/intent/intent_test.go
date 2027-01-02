@@ -100,6 +100,40 @@ func TestClassifyConstraintsAndResearchTools(t *testing.T) {
 	}
 }
 
+func TestClassifyActiveSessionFollowUps(t *testing.T) {
+	// Idle active session: no running loop, no pending scope (the audit's
+	// "yes start" / "can you expliot or try to expliot" scenario).
+	ctx := Context{ActiveSession: true, Running: false, PendingScope: false}
+	cases := []struct {
+		input string
+		want  Kind
+	}{
+		{"yes start", KindContinue},
+		{"yes, start now", KindContinue},
+		{"go ahead", KindContinue},
+		{"ok do it", KindContinue},
+		{"start", KindContinue},
+		{"can you expliot or try to expliot", KindInvestigation},
+		{"can you exploit or try to exploit", KindInvestigation},
+		{"try to scna the endpoints", KindInvestigation},
+		{"yes", KindSmalltalk},
+		{"what is SSRF?", KindQuestion},
+		{"start over", KindChangeTask},
+	}
+	for _, tc := range cases {
+		got := Classify(tc.input, ctx)
+		if got.Kind != tc.want {
+			t.Errorf("Classify(%q, %+v).Kind = %q (reason=%q), want %q", tc.input, ctx, got.Kind, got.Reason, tc.want)
+		}
+	}
+	if !LooksLikeActiveFollowUp("can you expliot or try to expliot") {
+		t.Error("typo'd exploit request should look like an active follow-up")
+	}
+	if LooksLikeActiveFollowUp("what is SSRF?") {
+		t.Error("conceptual question should not look like an active follow-up")
+	}
+}
+
 func TestClassifyMissingTargetSupersedes(t *testing.T) {
 	res := Classify("scan for open ports", Context{})
 	if res.Kind != KindInvestigation || !res.NeedsClarification {

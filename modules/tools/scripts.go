@@ -64,6 +64,10 @@ func spec(out string) (text string, acts []string) {
 	return "\n\n[osm] Every address in this API description, so there is no need to parse it.\nGET:\n" + list(gets) + "\nThese change something:\n" + list(others), acts
 }
 
+// maxTopScripts bounds how many script tags on one page are fetched directly;
+// imported chunks are still followed by pieces up to maxPieces.
+const maxTopScripts = 24
+
 // scripts lists the API addresses in an API description or in a page's scripts, each once per agent and fetched once per
 // job; "" = nothing new.
 func (t *Tools) scripts(ctx context.Context, pageURL, out string) string {
@@ -82,12 +86,19 @@ func (t *Tools) scripts(ctx context.Context, pageURL, out string) string {
 	if err != nil || !strings.Contains(strings.ToLower(out[:min(len(out), 4096)]), "text/html") {
 		return ""
 	}
-	var b, code strings.Builder // code: the page and its scripts
+	var b, code strings.Builder // code: the page, inline scripts, and its fetched scripts
 	code.WriteString(out)
+	for _, m := range inlineScrRE.FindAllStringSubmatch(out, -1) {
+		if strings.Contains(strings.ToLower(m[1]), "src=") {
+			continue
+		}
+		code.WriteString("\n")
+		code.WriteString(m[2])
+	}
 	n := 0
 	for _, m := range scriptRE.FindAllStringSubmatch(out, -1) {
 		src, err := page.Parse(m[1] + m[2] + m[3])
-		if err != nil || src.Host != page.Host || n == 6 {
+		if err != nil || src.Host != page.Host || n == maxTopScripts {
 			continue
 		}
 		u := src.String()
@@ -129,10 +140,12 @@ func (t *Tools) scripts(ctx context.Context, pageURL, out string) string {
 			places = "\n\n[osm] Try these with the proofs:" + places
 		}
 	}
+	// Static analysis always runs, with or without a browser or loaded proofs.
+	static := jsFindings(code.String())
 	if b.Len() == 0 {
-		return places
+		return places + static
 	}
-	return places + "\n\n[osm] API addresses in this page's scripts, so there is no need to search them:" + b.String()
+	return places + static + "\n\n[osm] API addresses in this page's scripts, so there is no need to search them:" + b.String()
 }
 
 var (

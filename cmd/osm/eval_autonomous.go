@@ -23,6 +23,9 @@ func init() {
 				evalJSON("", []map[string]any{evalToolCall("c2", "http_request",
 					fmt.Sprintf(`{"method":"GET","url":"%s/api/users","body":""}`, lab.URL))}, ""),
 				evalJSON("Confirmed on the local lab target: the root page serves a Lab Portal and /api/users returned a JSON user record with role admin (evidence from two HTTP requests).", nil, ""),
+				// Coverage push-back and a follow-up attempt may ask for a closing answer.
+				evalJSON("Confirmed on the local lab target: the root page serves a Lab Portal and /api/users returned a JSON user record with role admin (evidence from two HTTP requests).", nil, ""),
+				evalJSON("Confirmed on the local lab target: the root page serves a Lab Portal and /api/users returned a JSON user record with role admin (evidence from two HTTP requests).", nil, ""),
 			)
 			defer m.close()
 			cfg := evalConfig(m.server.URL, true)
@@ -64,6 +67,9 @@ func init() {
 				evalJSON("", []map[string]any{evalToolCall("c2", "os_exec", badArgs)}, ""),
 				evalJSON("", []map[string]any{evalToolCall("c3", "http_request",
 					fmt.Sprintf(`{"method":"GET","url":"%s/","body":""}`, lab.URL))}, ""),
+				evalJSON("Adjusted plan: find / was blocked twice, so I used a direct HTTP request and confirmed the Lab Portal page.", nil, ""),
+				// Coverage push-back and a follow-up attempt may ask for a closing answer.
+				evalJSON("Adjusted plan: find / was blocked twice, so I used a direct HTTP request and confirmed the Lab Portal page.", nil, ""),
 				evalJSON("Adjusted plan: find / was blocked twice, so I used a direct HTTP request and confirmed the Lab Portal page.", nil, ""),
 			)
 			defer m.close()

@@ -73,6 +73,11 @@ var (
 
 	continueRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:continue|resume|go\s+on|keep\s+going|proceed|carry\s+on|next|next\s+step|next\s+steps|keep\s+investigating|continue\s+(?:the\s+)?(?:investigation|work|scan|task)|please\s+continue)[.!?]*$`)
 
+	// affirmativeStartRE: an explicit go-ahead for the active session, including
+	// "yes start" and "ok, go ahead". Kept separate from smalltalkRE so a bare
+	// "yes" stays conversational while "yes start" resumes the investigation.
+	affirmativeStartRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:(?:yes|yeah|yep|sure|ok|okay|alright)\s*,?\s*)?(?:please\s+)?(?:start|begin|go\s+ahead|do\s+it|run\s+it|try\s+it|try\s+to\s+(?:exploit|scan|test|check|proceed)|proceed(?:\s+(?:with\s+)?(?:it|the\s+(?:investigation|scan|task|run|work)))?)(?:\s+(?:now|please|the\s+(?:investigation|scan|task|run|work)))*[.!?]*$`)
+
 	reportRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:(?:generate|write|create|export|produce|make)\s+(?:me\s+)?(?:a\s+)?(?:final\s+|security\s+|investigation\s+)?(?:report|writeup|write-up|summary)|(?:report|writeup|write-up)|(?:export|show)\s+(?:the\s+)?(?:verified\s+)?findings?)[.!?]*$`)
 
 	changePrefixRE = regexp.MustCompile(`(?i)^(?:please\s+)?(?:instead|actually|never\s?mind|forget\s+(?:that|it)|scratch\s+that|change\s+(?:task|objective|target|direction|goal)|switch\s+(?:to|target)|new\s+(?:target|objective|task|direction)|pivot(?:\s+to)?|start\s+over|restart|let'?s\s+(?:switch|pivot|change|start\s+over))(?:\s+|[.!?,;]|$)`)
@@ -172,6 +177,56 @@ func hasAnyPhrase(s string, phrases []string) bool {
 	return false
 }
 
+// actionTypos maps frequent misspellings of investigative verbs to their
+// canonical form. A typo like "expliot" must not silently downgrade an active
+// investigation request to tool-less chat.
+var actionTypos = []struct{ typo, fix string }{
+	{"expliot", "exploit"}, {"exloit", "exploit"}, {"expolit", "exploit"}, {"explit", "exploit"},
+	{"scna", "scan"}, {"sacn", "scan"},
+	{"enumrate", "enumerate"}, {"enumerat", "enumerate"},
+	{"atack", "attack"}, {"attak", "attack"},
+	{"brutforce", "bruteforce"}, {"brute_force", "bruteforce"},
+	{"proeb", "probe"}, {"prbe", "probe"},
+	{"crwal", "crawl"}, {"fuz", "fuzz"},
+}
+
+var actionTypoREs = func() []struct {
+	re  *regexp.Regexp
+	fix string
+} {
+	out := make([]struct {
+		re  *regexp.Regexp
+		fix string
+	}, 0, len(actionTypos))
+	for _, t := range actionTypos {
+		out = append(out, struct {
+			re  *regexp.Regexp
+			fix string
+		}{regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(t.typo) + `\b`), t.fix})
+	}
+	return out
+}()
+
+// normalizeActionTypos repairs common action-verb typos before intent matching.
+func normalizeActionTypos(s string) string {
+	for _, t := range actionTypoREs {
+		s = t.re.ReplaceAllString(s, t.fix)
+	}
+	return s
+}
+
+// LooksLikeActiveFollowUp reports whether an input reads like a go-ahead or an
+// investigative instruction rather than pure conversation. It is used by the
+// conversational surface to warn or resume instead of roleplaying an action
+// with zero tools attached.
+func LooksLikeActiveFollowUp(input string) bool {
+	if hasAnyPhrase(strings.ToLower(input), noToolPhrases) {
+		return false
+	}
+	n := normalizeActionTypos(strings.TrimSpace(input))
+	return affirmativeStartRE.MatchString(n) || actionRE.MatchString(n)
+}
+
 // Classify returns the routing decision for input given the current context.
 // Ordering matters: explicit constraints and lifecycle commands outrank form-based
 // guesses, and a greeting can never be mistaken for an investigation request.
@@ -188,6 +243,7 @@ func Classify(input string, ctx Context) Result {
 	}
 
 	lower := strings.ToLower(s)
+	effective := normalizeActionTypos(s)
 	cons := Constraints{
 		NoTools:  hasAnyPhrase(lower, noToolPhrases),
 		ReadOnly: hasAnyPhrase(lower, readOnlyPhrases),
@@ -245,6 +301,11 @@ func Classify(input string, ctx Context) Result {
 	if continueRE.MatchString(s) && ctx.ActiveSession && len(targets) == 0 {
 		return Result{Kind: KindContinue, Confidence: 0.95, Constraints: cons, Reason: "continue active session"}
 	}
+	// Affirmative start / go-ahead during an active session resumes the investigation
+	// instead of falling through to tool-less smalltalk.
+	if ctx.ActiveSession && len(targets) == 0 && affirmativeStartRE.MatchString(effective) {
+		return Result{Kind: KindContinue, Confidence: 0.93, Constraints: cons, Reason: "affirmative start inside active session"}
+	}
 
 	// Explicit tool prohibition keeps the request conversational even when a target appears.
 	if cons.NoTools {
@@ -254,13 +315,13 @@ func Classify(input string, ctx Context) Result {
 	// Solving a CTF / challenge + a local file or flag mention is an autonomous
 	// file-mode task, not smalltalk and not a chat-only question.
 	if !strings.HasSuffix(s, "?") && ctfRequestRE.MatchString(s) &&
-		(localFileRefRE.MatchString(s) || actionRE.MatchString(s) || strings.Contains(lower, "solve") || strings.Contains(lower, "crack")) {
+		(localFileRefRE.MatchString(s) || actionRE.MatchString(effective) || strings.Contains(lower, "solve") || strings.Contains(lower, "crack")) {
 		return Result{Kind: KindCTF, Confidence: 0.95, Constraints: cons,
 			Reason: "CTF/challenge solve request with local file or flag objective"}
 	}
 
 	// Action verb + target (or pending/current scope) means an active investigation.
-	hasAction := actionRE.MatchString(s)
+	hasAction := actionRE.MatchString(effective)
 	if hasAction && (len(targets) > 0 || ctx.PendingScope || ctx.ActiveSession) {
 		return Result{Kind: KindInvestigation, Confidence: 0.9, Constraints: cons, Reason: "explicit investigative action"}
 	}
