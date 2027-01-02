@@ -131,7 +131,7 @@ func buildArgs(tool string, req Request) []string {
 	case "radare2", "rizin":
 		cmd := "aaa; afl"
 		if req.Function != "" {
-			cmd = "aaa; pdf @ " + req.Function
+			cmd = "aaa; pdc @ " + req.Function
 		}
 		return []string{"-q", "-c", cmd, req.Target}
 	case "pycdc":

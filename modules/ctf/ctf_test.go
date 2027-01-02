@@ -3,6 +3,7 @@ package ctf_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"caesar-osm/modules/blackboard"
@@ -69,6 +70,27 @@ func TestClassifyAndTaskGraphRouting(t *testing.T) {
 	})
 	if withRefURL.Kind != ctf.KindCrackme {
 		t.Fatalf("reference URL in notes should not trigger web/multi-stage classification: %+v", withRefURL)
+	}
+
+	// Directory containing a text file before a native binary must classify as
+	// crackme/reverse AND select the binary as FileProfile (not the text file).
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AAA_readme.txt"), []byte("notes"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	binData, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatalf("read executable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chall"), binData, 0o755); err != nil {
+		t.Fatalf("write temp binary: %v", err)
+	}
+	dirCrackme := ctf.Classify(ctf.ChallengeInput{TargetPath: dir})
+	if dirCrackme.Kind != ctf.KindCrackme || len(dirCrackme.Engines) != 1 || dirCrackme.Engines[0] != "reverse" {
+		t.Fatalf("unexpected directory crackme classification: %+v", dirCrackme)
+	}
+	if dirCrackme.FileProfile == nil || dirCrackme.FileProfile.Format != "elf" {
+		t.Fatalf("expected ELF FileProfile over readme text file, got %+v", dirCrackme.FileProfile)
 	}
 
 	eng := ctf.New()

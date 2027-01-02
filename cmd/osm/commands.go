@@ -21,16 +21,52 @@ import (
 	"caesar-osm/modules/tools"
 )
 
+// resolveSkillsDir finds the active playbook directory regardless of cwd
+// (handles running from the repo root, via bin/osm, or from an arbitrary directory).
+func resolveSkillsDir() string {
+	cwd, _ := os.Getwd()
+	home, _ := os.UserHomeDir()
+	var candidates []string
+	if cwd != "" {
+		candidates = append(candidates, filepath.Join(cwd, "skills"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "..", "skills"),
+			filepath.Join(exeDir, "skills"),
+		)
+	}
+	if home != "" {
+		candidates = append(candidates, filepath.Join(home, ".osm", "skills"))
+	}
+	for _, d := range candidates {
+		if len(tools.Skills(d)) > 0 {
+			return filepath.Clean(d)
+		}
+	}
+	if cwd != "" {
+		return filepath.Join(cwd, "skills")
+	}
+	return ""
+}
+
 func (a *App) showSkills() {
 	cwd, _ := os.Getwd()
 	home, _ := os.UserHomeDir()
-	dirs := []string{filepath.Join(cwd, "skills")}
+	dirs := []string{resolveSkillsDir()}
+	if cwd != "" {
+		dirs = append(dirs, filepath.Join(cwd, "skills"))
+	}
 	if home != "" {
 		dirs = append(dirs, filepath.Join(home, ".osm", "skills"))
 	}
 	var all []tools.Skill
 	seen := map[string]bool{}
 	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
 		for _, s := range tools.Skills(d) {
 			if !seen[s.Name] {
 				seen[s.Name] = true
@@ -39,7 +75,7 @@ func (a *App) showSkills() {
 		}
 	}
 	if len(all) == 0 {
-		a.ui.Info("No skills found in ./skills or ~/.osm/skills.")
+		a.ui.Info("No skills found in ./skills, <binary>/../skills, or ~/.osm/skills.")
 		return
 	}
 	rows := make([][]string, 0, len(all))
@@ -177,12 +213,12 @@ func (a *App) runDoctor(ctx context.Context) {
 	}
 
 	// 4. Skills directory
-	cwd, _ := os.Getwd()
-	sk := tools.Skills(filepath.Join(cwd, "skills"))
+	skillsDir := resolveSkillsDir()
+	sk := tools.Skills(skillsDir)
 	if len(sk) > 0 {
-		rows = append(rows, []string{"Skills", "OK", fmt.Sprintf("%d loaded from ./skills", len(sk))})
+		rows = append(rows, []string{"Skills", "OK", fmt.Sprintf("%d loaded from %s", len(sk), skillsDir)})
 	} else {
-		rows = append(rows, []string{"Skills", "WARN", "no skills found in ./skills"})
+		rows = append(rows, []string{"Skills", "WARN", "no skills found (checked ./skills, <binary>/../skills, ~/.osm/skills)"})
 	}
 
 	// 5. External security binaries

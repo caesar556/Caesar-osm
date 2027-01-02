@@ -23,6 +23,70 @@ import (
 	"time"
 )
 
+// taskNeedsStrongerReasoning reports whether any task (reverse engineering,
+// cryptography, exploitation, privilege escalation, code audit, or multi-step
+// root-cause analysis) benefits from a stronger reasoning model.
+func taskNeedsStrongerReasoning(goal, ctfKind string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(ctfKind)) {
+	case "crackme", "pwn", "dotnet_java", "multi_stage":
+		return "ctf kind=" + ctfKind, true
+	}
+	g := strings.ToLower(goal)
+	if strings.TrimSpace(g) == "" {
+		return "", false
+	}
+	categories := []struct {
+		label string
+		terms []string
+	}{
+		{"reverse/decompilation", []string{"reverse", "keygen", "crackme", "disassembl", "decompil", "obfuscat", "state machine", "bytecode", "firmware", "binary analysis", "elf ", "pe32", "apk"}},
+		{"crypto/constraint solving", []string{"crypto", "cipher", "rsa", "aes", "prng", "lattice", "z3", "discrete log", "elliptic", "hash crack", "decrypt"}},
+		{"exploitation/chaining", []string{"buffer overflow", "rop", "heap", "ret2libc", "shellcode", "privesc", "privilege escalation", "exploit chain", "deserializ", "race condition", "ssrf", "sqli", "rce"}},
+		{"deep audit/analysis", []string{"root cause", "code audit", "architecture review", "multi-step", "complex", "vulnerability chain"}},
+	}
+	for _, cat := range categories {
+		for _, term := range cat.terms {
+			if strings.Contains(g, term) {
+				return cat.label, true
+			}
+		}
+	}
+	return "", false
+}
+
+// selectStrongerProvider returns a distinct planner or reviewer provider from
+// gw when configured separately from the default executor provider.
+func selectStrongerProvider(gw *model.RoleGateway, current model.Provider) (model.Provider, string, bool) {
+	if gw == nil {
+		return nil, "", false
+	}
+	for _, role := range []string{model.RoleReviewer, model.RolePlanner} {
+		cand := gw.For(role)
+		if cand == nil || cand == current {
+			continue
+		}
+		// Skip if both wrap the exact same model client.
+		curCP, curOK := current.(*model.ClientProvider)
+		candCP, candOK := cand.(*model.ClientProvider)
+		if curOK && candOK && curCP.Client != nil && candCP.Client != nil &&
+			curCP.Client.Model == candCP.Client.Model && curCP.Client.URL == candCP.Client.URL {
+			continue
+		}
+		return cand, role, true
+	}
+	return nil, "", false
+}
+
+func isLightweightModel(name string) bool {
+	n := strings.ToLower(name)
+	for _, tok := range []string{"flash-lite", "-mini", "_mini", "/mini", "-nano", "_nano", "/nano", "haiku", "-tiny", "-small"} {
+		if strings.Contains(n, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	a.mu.Lock()
 	st := a.state
@@ -52,6 +116,29 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	}
 	if execProv == nil {
 		execProv = &model.ClientProvider{Client: execCli, Caps: execCfg.Capabilities()}
+	}
+	// General reasoning-based model routing: escalate ANY reasoning-heavy task
+	// (not just reverse engineering) to a configured stronger role provider
+	// (planner/reviewer) when one exists in the RoleGateway.
+	a.mu.Lock()
+	goalText := cmp.Or(a.activeGoal, a.lastPrompt)
+	ctfKind := ""
+	if a.activeCTF {
+		ctfKind = a.ctfKind
+	}
+	a.mu.Unlock()
+	if reason, needsStronger := taskNeedsStrongerReasoning(goalText, ctfKind); needsStronger {
+		if routedProv, routedRole, ok := selectStrongerProvider(gw, execProv); ok {
+			execProv = routedProv
+			if cp, isCP := routedProv.(*model.ClientProvider); isCP && cp.Client != nil {
+				execCli = cp.Client
+				execCli.OnUsage = a.recordUsage
+				execCli.MaxRetries = 1
+			}
+			a.ui.Info(fmt.Sprintf("Model routing: escalated to %s role for reasoning-heavy task (%s)", routedRole, reason))
+		} else if isLightweightModel(execCfg.Model) {
+			a.ui.Warn(fmt.Sprintf("Task needs deeper reasoning (%s), but active model is %s with no distinct planner/reviewer role configured.", reason, execCfg.Model))
+		}
 	}
 
 	home, _ := os.UserHomeDir()
@@ -100,6 +187,10 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 	// instead of the netjail path, which blocks all network jobs when scope is empty.
 	fileOnlyMode := pol == nil || pol.Scope().Empty()
 
+	skillsDir := resolveSkillsDir()
+	if len(tools.Skills(skillsDir)) == 0 {
+		a.ui.Warn("No playbooks/skills found (checked ./skills, <binary>/../skills, ~/.osm/skills); load \"ctf-*\" will be unavailable.")
+	}
 	t := &tools.Tools{
 		Box: tools.Box{
 			Dir:       cwd,
@@ -154,7 +245,7 @@ func (a *App) buildEngine(bus *EventBus) (*loop.Engine, error) {
 			return al.Watch(ctx)
 		},
 		Extra: &tools.Extra{
-			Skills:        filepath.Join(cwd, "skills"),
+			Skills:        skillsDir,
 			Lessons:       filepath.Join(home, ".osm", "lessons"),
 			Memory:        filepath.Join(home, ".osm", "memory.md"),
 			Accounts:      accounts,

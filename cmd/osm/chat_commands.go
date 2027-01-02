@@ -33,6 +33,7 @@ func (a *App) clearConversation(clearScreen bool) {
 	a.msgs = nil
 	a.pendingScope = ""
 	a.activeGoal = ""
+	a.ctfKind = ""
 	a.lastAnswer = ""
 	a.sessionAllowedTools = nil
 	a.failureMemory = nil

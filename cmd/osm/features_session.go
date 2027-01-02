@@ -260,8 +260,13 @@ func (a *App) handleCTF(ctx context.Context, arg string) {
 
 	// Remember the challenge location: the engine's flag gate uses it to decide
 	// which executions are challenge-derived proof.
+	prof := ctf.Classify(ctf.ChallengeInput{
+		TargetPath: resolved.workDir,
+		Notes:      resolved.prompt,
+	})
 	a.mu.Lock()
 	a.ctfDir = resolved.workDir
+	a.ctfKind = string(prof.Kind)
 	a.mu.Unlock()
 
 	// Register all discovered directories plus cwd so bare /ctf works and the
@@ -292,10 +297,6 @@ func (a *App) handleCTF(ctx context.Context, arg string) {
 		}
 	}
 
-	prof := ctf.Classify(ctf.ChallengeInput{
-		TargetPath: resolved.workDir,
-		Notes:      resolved.prompt,
-	})
 	if len(prof.Engines) > 0 {
 		a.ui.Info(fmt.Sprintf("CTF triage: kind=%s engines=%s", prof.Kind, strings.Join(prof.Engines, " -> ")))
 	}
@@ -319,6 +320,9 @@ func ctfTaskPrompt(workDir, userPrompt string) string {
 	if listing := ctfFileListing(workDir); listing != "" {
 		fmt.Fprintf(&b, "\n\nInitial file listing (including dotfiles):\n%s", listing)
 	}
+	if reHint := detectREDecompilerHint(workDir); reHint != "" {
+		fmt.Fprintf(&b, "\n\n%s", reHint)
+	}
 	fmt.Fprintf(&b, `
 
 CTF strategy (challenge files in %s):
@@ -331,9 +335,49 @@ CTF strategy (challenge files in %s):
 5. Attempt a ZipCrypto known-plaintext attack (bkcrack) ONLY with >=12 contiguous known plaintext bytes whose CRC-32 matches an entry's CRC-32; verify the CRC first before running a long attack.
 6. For commands that may exceed the 5-minute foreground timeout, use os_exec with background=true and monitor via os_proc (shell & jobs die with the sandbox).
 7. For Windows .NET / Mono / ConfuserEx binaries: prefer a real decompiler (ilspycmd via tool_ensure, monodis, de4dot) when available; if unavailable, use locally installed dotnet with System.Reflection.Metadata or cached Mono.Cecil to read the #US (user strings) and #Strings heaps, then disassemble the IL of the flag/message-box method. ConfuserEx uses opaque switch state machines (v = (v * mul) ^ xor; switch (v modulo N)) to reorder string fragments: read the initial seed and mul/xor constants from the IL, simulate the uint32 state machine to get the exact case order, and map each case to its ldstr token in #US before concatenating. Embedded .resources with PADPADP are often empty decoys. HARD RULE: never write a script that prints a candidate flag you assembled by hand or guessed the order of; every character of the reported flag must be computed by a decoder, state-machine emulator, or verifier over the binary. If you only have the unordered fragments, keep decoding — do not guess. Also preserve the challenge's exact flag format: a bare hash answer must not be wrapped in flag{...} unless the binary/verifier produces that wrapper.
-8. Adapt to the challenge category from observed evidence: ELF/pwn -> checksec, readelf, objdump, gdb, pwntools/ropper; crypto -> identify encoding/cipher from constants and use python3/openssl/z3/RsaCtfTool; forensics/stego -> binwalk, exiftool, zsteg, foremost, strings, xxd; web/URL/authorized network targets -> curl and http_request with scope enforcement, jq, ffuf, sqlmap. Load the matching playbook with load "ctf-<category>" (e.g. ctf-reverse, ctf-pwn, ctf-crypto, ctf-forensics, ctf-web) or "solve-challenge" when the first observation identifies the category.
+8. Adapt to the challenge category from observed evidence: ELF/pwn -> checksec, readelf, objdump, ltrace, gdb, pwntools/ropper (for keygen/crackme binaries, prefer pseudocode/decompilation via r2/ghidra if available, carefully trace the exact transform without confusing xor zeroing or stack canaries for cipher ops, and write a Python invert-and-verify script against the real binary instead of patching checks in gdb or looping on broken gdb -batch commands); crypto -> identify encoding/cipher from constants and use python3/openssl/z3/RsaCtfTool; forensics/stego -> binwalk, exiftool, zsteg, foremost, strings, xxd; web/URL/authorized network targets -> curl and http_request with scope enforcement, jq, ffuf, sqlmap. Load the matching playbook with load "ctf-<category>" (e.g. ctf-reverse, ctf-pwn, ctf-crypto, ctf-forensics, ctf-web) or "solve-challenge" when the first observation identifies the category.
 9. Tool selection: use tool_ensure with action "inspect" or "list" once to see what is already available; call tool_ensure with action "ensure" only for a specific missing tool needed by your current hypothesis. If installation requires sudo/root and no isolated method works, report the exact command from install_hint to the user and continue with local techniques — do not loop on package managers. On unfamiliar errors or dead ends, call failure_recover with the exact command, exit code and stderr; web research results are hypotheses only, never proof of a flag.
 10. Stop as soon as a flag is verified in real tool output and report the exact flag; do not guess flags and do not keep probing after the goal is met.`, dir, dir, dir)
+	return b.String()
+}
+
+// detectREDecompilerHint inspects locally installed reverse-engineering and
+// decompilation binaries so the agent knows immediately which pseudocode tool
+// is available instead of probing blindly.
+func detectREDecompilerHint(workDir string) string {
+	var decompilers, helpers []string
+	for _, bin := range []string{"r2", "radare2", "rizin", "analyzeHeadless", "ghidra"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			decompilers = append(decompilers, bin)
+		}
+	}
+	for _, bin := range []string{"objdump", "readelf", "ltrace", "gdb", "nm", "strings"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			helpers = append(helpers, bin)
+		}
+	}
+	if len(decompilers) == 0 && len(helpers) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Detected local RE/analysis tools:")
+	if len(decompilers) > 0 {
+		fmt.Fprintf(&b, "\n- Decompilers available: %s", strings.Join(decompilers, ", "))
+		switch decompilers[0] {
+		case "r2", "radare2", "rizin":
+			fmt.Fprintf(&b, "\n- Quick pseudocode command: %s -q -c \"aaa; afl; pdc @ main\" <binary>", decompilers[0])
+		case "analyzeHeadless":
+			b.WriteString("\n- Quick headless Ghidra decompile: analyzeHeadless /tmp/ghidra_proj proj -import <binary> -deleteProject")
+		}
+	} else {
+		b.WriteString("\n- Decompilers available: none (r2/radare2/rizin/ghidra not installed; use objdump -d + ltrace, or ask user to install radare2/rizin for pseudocode)")
+	}
+	if len(helpers) > 0 {
+		fmt.Fprintf(&b, "\n- Static/dynamic helpers: %s", strings.Join(helpers, ", "))
+	}
+	if workDir != "" {
+		fmt.Fprintf(&b, "\n- Target directory: %s", workDir)
+	}
 	return b.String()
 }
 
